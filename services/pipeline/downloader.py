@@ -38,7 +38,7 @@ def make_hf_fetcher(repo_id: str = RCAEVAL_REPO_ID) -> FileFetcher:
     """Create a Hugging Face dataset file fetcher copying from cache into `local_path`.
 
     Copies rather than symlinks into `data/raw/` to avoid Windows symlink privilege
-    failures and keep `data/raw/` self-contained for DuckDB queries.
+    failures and keep `data/raw/` self-contained for local Parquet reads.
     """
 
     def _fetch(remote_path: str, local_path: Path) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import duckdb
+import pandas as pd
 import structlog
 
 from packages.common.schemas import DatasetProfile
@@ -31,7 +31,7 @@ def sync_dataset(
     manifest_path = data_dir / "manifests" / "split_manifest.json"
 
     index_path = download_cases_index(raw_dir, force=force)
-    cases_df = duckdb.read_parquet(index_path.as_posix()).df()
+    cases_df = pd.read_parquet(index_path)
 
     manifest = build_split_manifest(
         cases_df,
