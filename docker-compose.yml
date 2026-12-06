@@ -1,7 +1,9 @@
+name: rcaeval
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
-    container_name: aegis-postgres
+    container_name: RCAEval-postgres
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-aegis_rca}
@@ -21,7 +23,7 @@ services:
 
   kafka:
     image: apache/kafka:3.9.0
-    container_name: aegis-kafka
+    container_name: RCAEval-kafka
     restart: unless-stopped
     ports:
       - "9092:9092"
@@ -58,7 +60,7 @@ services:
 
   phoenix:
     image: arizephoenix/phoenix:latest
-    container_name: aegis-phoenix
+    container_name: RCAEval-phoenix
     profiles: ["observability"]
     restart: unless-stopped
     ports:
@@ -72,7 +74,7 @@ services:
 
   prometheus:
     image: prom/prometheus:v3.2.1
-    container_name: aegis-prometheus
+    container_name: RCAEval-prometheus
     profiles: ["observability"]
     restart: unless-stopped
     ports:
