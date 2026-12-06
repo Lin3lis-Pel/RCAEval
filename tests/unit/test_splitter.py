@@ -92,6 +92,48 @@ def test_build_split_manifest_dev_profile_caps_total_cases_preserving_strata() -
 
 
 @pytest.mark.unit
+def test_build_split_manifest_dev_profile_preserves_re3_in_test_split_under_imbalance() -> None:
+    """Mirrors real RCAEval proportions (large RE2 strata + smaller RE3 strata)."""
+    rows: list[dict[str, object]] = []
+    for system in ("ob", "tt"):
+        for fault in ("cpu", "delay", "disk", "loss", "mem", "socket"):
+            for i in range(15):
+                rows.append(
+                    {
+                        "case": f"re2{system}_svc_{fault}_{i}",
+                        "suite": "RE2",
+                        "system": system,
+                        "fault": fault,
+                        "has_logs": True,
+                        "has_traces": True,
+                    }
+                )
+        for fault in ("f1", "f2", "f3", "f4", "f5"):
+            for i in range(6):
+                rows.append(
+                    {
+                        "case": f"re3{system}_svc_{fault}_{i}",
+                        "suite": "RE3",
+                        "system": system,
+                        "fault": fault,
+                        "has_logs": True,
+                        "has_traces": True,
+                    }
+                )
+
+    manifest = build_split_manifest(
+        pd.DataFrame(rows), profile=DatasetProfile.DEV, seed=42, dev_max_cases=50
+    )
+
+    assert len(manifest.train_cases) == 40
+    assert len(manifest.test_cases) == 10
+    re2_test = [c for c in manifest.test_cases if c.startswith("re2")]
+    re3_test = [c for c in manifest.test_cases if c.startswith("re3")]
+    assert len(re2_test) >= 1
+    assert len(re3_test) >= 2
+
+
+@pytest.mark.unit
 def test_manifest_round_trips_json_on_disk(tmp_path: Path) -> None:
     df = _make_cases_df(per_stratum=5)
     manifest = build_split_manifest(df, profile=DatasetProfile.DEV, seed=7)

@@ -65,5 +65,16 @@ def test_migrations_apply_idempotently_and_create_rag_indexes() -> None:
         )
         indexes = {row[0] for row in cur.fetchall()}
 
+        cur.execute(
+            """
+            SELECT table_name, column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+            """
+        )
+        columns = {(row[0], row[1]) for row in cur.fetchall()}
+
     assert EXPECTED_TABLES.issubset(tables)
     assert EXPECTED_RAG_INDEXES.issubset(indexes)
+    assert ("service_baselines", "source_case_ids") in columns
+    assert ("log_templates", "template_id") in columns

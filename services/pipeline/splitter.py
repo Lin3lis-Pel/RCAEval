@@ -5,55 +5,65 @@ from __future__ import annotations
 import math
 import random
 from pathlib import Path
+from typing import NamedTuple, TypeVar
 
 import pandas as pd
 
 from packages.common.schemas import DatasetProfile, SplitManifest
 
-REQUIRED_COLUMNS: frozenset[str] = frozenset({"case", "system", "fault", "has_logs", "has_traces"})
+REQUIRED_COLUMNS: frozenset[str] = frozenset(
+    {"case", "suite", "system", "fault", "has_logs", "has_traces"}
+)
 DEFAULT_DEV_MAX_CASES = 50
-DEFAULT_TEST_RATIO = 0.20
+TEST_RATIO = 0.20
+
+_K = TypeVar("_K", bound=tuple[str, ...] | str)
 
 
-def _allocate_counts(
-    sizes: dict[tuple[str, str], int], target_total: int
-) -> dict[tuple[str, str], int]:
-    """Allocate `target_total` items across strata using largest-remainder apportionment.
+class StratumKey(NamedTuple):
+    """Stratification bucket combining benchmark suite, microservice system, and fault type."""
 
-    Guarantees at least 1 item per stratum whenever `target_total >= len(sizes)` so small
+    suite: str
+    system: str
+    fault: str
+
+
+def _allocate_counts(sizes: dict[_K, int], target_total: int) -> dict[_K, int]:
+    """Allocate `target_total` items across buckets using largest-remainder apportionment.
+
+    Guarantees at least 1 item per bucket whenever `target_total >= len(sizes)` so smaller
     fault categories (such as RE3 code-level bugs) remain represented in dev profiles.
     """
     total_available = sum(sizes.values())
     if target_total >= total_available:
         return dict(sizes)
 
-    strata = sorted(sizes)
-    allocated: dict[tuple[str, str], int] = {k: 0 for k in strata}
+    keys = sorted(sizes)
+    allocated: dict[_K, int] = {k: 0 for k in keys}
 
-    # Reserve 1 slot per stratum first when budget allows full stratum coverage.
     remaining = target_total
-    if target_total >= len(strata):
-        for key in strata:
+    if target_total >= len(keys):
+        for key in keys:
             allocated[key] = 1
             remaining -= 1
 
     if remaining <= 0:
         return allocated
 
-    capacities = {k: sizes[k] - allocated[k] for k in strata}
+    capacities = {k: sizes[k] - allocated[k] for k in keys}
     cap_total = sum(capacities.values())
     if cap_total == 0:
         return allocated
 
-    raw_shares = {k: (capacities[k] / cap_total) * remaining for k in strata}
-    floors = {k: min(capacities[k], math.floor(raw_shares[k])) for k in strata}
-    for key in strata:
+    raw_shares = {k: (capacities[k] / cap_total) * remaining for k in keys}
+    floors = {k: min(capacities[k], math.floor(raw_shares[k])) for k in keys}
+    for key in keys:
         allocated[key] += floors[key]
 
     leftover = target_total - sum(allocated.values())
     if leftover > 0:
         remainders = sorted(
-            strata,
+            keys,
             key=lambda k: (-(raw_shares[k] - floors[k]), k),
         )
         for key in remainders:
@@ -66,12 +76,61 @@ def _allocate_counts(
     return allocated
 
 
+def _allocate_test_quotas(
+    selected_by_stratum: dict[StratumKey, list[str]],
+    target_test: int,
+) -> dict[StratumKey, int]:
+    """Allocate held-out test slots proportionally by suite first, then by stratum.
+
+    Allocating at the suite level first prevents larger RE2 strata from consuming every
+    test slot in small dev subsets and starving RE3 code-level fault evaluation.
+    """
+    test_quotas: dict[StratumKey, int] = {k: 0 for k in selected_by_stratum}
+
+    suites = sorted({k.suite for k in selected_by_stratum})
+    suite_totals = {
+        suite: sum(len(v) for k, v in selected_by_stratum.items() if k.suite == suite)
+        for suite in suites
+    }
+    suite_test_targets = _allocate_counts(suite_totals, target_test)
+
+    unassigned = 0
+    for suite in suites:
+        suite_target = suite_test_targets[suite]
+        suite_strata = {k: v for k, v in selected_by_stratum.items() if k.suite == suite}
+        eligible = {k: len(v) - 1 for k, v in suite_strata.items() if len(v) >= 2}
+
+        if sum(eligible.values()) >= suite_target and eligible:
+            allocated = _allocate_counts(eligible, suite_target)
+            test_quotas.update(allocated)
+        else:
+            for key, cap in eligible.items():
+                test_quotas[key] = cap
+            still_needed = suite_target - sum(eligible.values())
+            singles = [k for k in sorted(suite_strata) if len(suite_strata[k]) == 1]
+            for key in singles[:still_needed]:
+                test_quotas[key] = 1
+                still_needed -= 1
+            unassigned += still_needed
+
+    if unassigned > 0:
+        for key in sorted(selected_by_stratum):
+            if unassigned == 0:
+                break
+            headroom = len(selected_by_stratum[key]) - test_quotas[key] - 1
+            if headroom > 0:
+                take = min(headroom, unassigned)
+                test_quotas[key] += take
+                unassigned -= take
+
+    return test_quotas
+
+
 def build_split_manifest(
     cases_df: pd.DataFrame,
     profile: DatasetProfile = DatasetProfile.DEV,
     *,
     seed: int = 42,
-    test_ratio: float = DEFAULT_TEST_RATIO,
     dev_max_cases: int = DEFAULT_DEV_MAX_CASES,
 ) -> SplitManifest:
     """Build a deterministic, zero-leakage stratified 80/20 split over RE2+RE3 cases.
@@ -82,19 +141,19 @@ def build_split_manifest(
     missing = REQUIRED_COLUMNS - set(cases_df.columns)
     if missing:
         raise ValueError(f"cases_df missing required columns: {sorted(missing)}")
-    if not (0.0 < test_ratio < 1.0):
-        raise ValueError(f"test_ratio must be strictly between 0 and 1, got {test_ratio}")
 
     multimodal = cases_df[cases_df["has_logs"].astype(bool) & cases_df["has_traces"].astype(bool)]
     if multimodal.empty:
         raise ValueError("No multi-modal cases (has_logs & has_traces) found in cases_df")
 
     rng = random.Random(seed)
-    grouped: dict[tuple[str, str], list[str]] = {}
-    for (system, fault), group in multimodal.groupby(["system", "fault"], sort=True):
+    grouped: dict[StratumKey, list[str]] = {}
+    for (suite, system, fault), group in multimodal.groupby(
+        ["suite", "system", "fault"], sort=True
+    ):
         case_ids = sorted(str(c) for c in group["case"].tolist())
         rng.shuffle(case_ids)
-        grouped[(str(system), str(fault))] = case_ids
+        grouped[StratumKey(str(suite), str(system), str(fault))] = case_ids
 
     if profile == DatasetProfile.DEV:
         sizes = {k: len(v) for k, v in grouped.items()}
@@ -107,23 +166,8 @@ def build_split_manifest(
     if total_selected < 2:
         raise ValueError("At least 2 multi-modal cases are required to create a train/test split")
 
-    target_test = max(1, min(total_selected - 1, round(total_selected * test_ratio)))
-
-    # Allocate test slots across strata with >= 2 cases first so no stratum is emptied from train.
-    eligible_for_test = {k: len(v) - 1 for k, v in selected_by_stratum.items() if len(v) >= 2}
-    test_quotas: dict[tuple[str, str], int] = {k: 0 for k in selected_by_stratum}
-
-    if sum(eligible_for_test.values()) >= target_test and eligible_for_test:
-        allocated_test = _allocate_counts(eligible_for_test, target_test)
-        test_quotas.update(allocated_test)
-    else:
-        # Fallback when almost all strata contain only a single case in tiny dev subsets.
-        for key, cap in eligible_for_test.items():
-            test_quotas[key] = cap
-        remaining = target_test - sum(test_quotas.values())
-        singles = [k for k in sorted(selected_by_stratum) if len(selected_by_stratum[k]) == 1]
-        for key in singles[:remaining]:
-            test_quotas[key] = 1
+    target_test = max(1, min(total_selected - 1, round(total_selected * TEST_RATIO)))
+    test_quotas = _allocate_test_quotas(selected_by_stratum, target_test)
 
     train_cases: list[str] = []
     test_cases: list[str] = []

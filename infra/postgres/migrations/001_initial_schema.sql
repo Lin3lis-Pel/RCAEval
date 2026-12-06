@@ -7,7 +7,6 @@
 -- pass and maintains strong recall as incremental postmortems/templates are inserted.
 
 CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 -- 1. Historical Service Baselines (strictly populated from the 80% train split)
 CREATE TABLE IF NOT EXISTS service_baselines (
@@ -21,6 +20,8 @@ CREATE TABLE IF NOT EXISTS service_baselines (
     p99 DOUBLE PRECISION NOT NULL,
     sample_count BIGINT NOT NULL,
     source_case_count INTEGER NOT NULL,
+    -- Provenance array enables automated CI/Phase 2 assertions verifying zero test-set leakage.
+    source_case_ids TEXT[] NOT NULL DEFAULT '{}',
     computed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (system, service, metric_name)
 );
@@ -141,17 +142,17 @@ CREATE INDEX IF NOT EXISTS idx_hist_postmortems_tsv ON historical_postmortems US
 CREATE INDEX IF NOT EXISTS idx_hist_postmortems_embedding ON historical_postmortems USING hnsw (embedding vector_cosine_ops);
 
 CREATE TABLE IF NOT EXISTS log_templates (
-    template_key TEXT PRIMARY KEY,
     system TEXT NOT NULL,
     service TEXT NOT NULL,
+    template_id TEXT NOT NULL,
     template_text TEXT NOT NULL,
     sample_count BIGINT NOT NULL DEFAULT 0,
     error_rate DOUBLE PRECISION NOT NULL DEFAULT 0.0,
     template_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', template_text)) STORED,
     embedding VECTOR(384),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (system, service, template_id)
 );
-CREATE INDEX IF NOT EXISTS idx_log_templates_system_service ON log_templates (system, service);
 CREATE INDEX IF NOT EXISTS idx_log_templates_tsv ON log_templates USING GIN (template_tsv);
 CREATE INDEX IF NOT EXISTS idx_log_templates_embedding ON log_templates USING hnsw (embedding vector_cosine_ops);
 

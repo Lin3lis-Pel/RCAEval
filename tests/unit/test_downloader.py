@@ -4,11 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from services.pipeline.downloader import (
-    CASE_TELEMETRY_FILES,
-    download_case_files,
-    download_cases_index,
-)
+from services.pipeline.downloader import download_case_files, download_cases_index
 
 
 @pytest.mark.unit
@@ -49,14 +45,19 @@ def test_download_case_files_downloads_all_telemetry_parquets_idempotently(tmp_p
         fetcher=fake_fetcher,
     )
 
-    expected_per_case = len(CASE_TELEMETRY_FILES)
-    assert first.downloaded == 2 * expected_per_case
+    assert first.downloaded == 6
     assert first.skipped == 0
     assert first.failed == {}
     assert second.downloaded == 0
-    assert second.skipped == 2 * expected_per_case
-    assert "re2ob_checkoutservice_cpu_1/metrics.parquet" in fetched
-    assert "re3ob_adservice_f3_1/traces.parquet" in fetched
+    assert second.skipped == 6
+    assert fetched == [
+        "re2ob_checkoutservice_cpu_1/metrics.parquet",
+        "re2ob_checkoutservice_cpu_1/logs.parquet",
+        "re2ob_checkoutservice_cpu_1/traces.parquet",
+        "re3ob_adservice_f3_1/metrics.parquet",
+        "re3ob_adservice_f3_1/logs.parquet",
+        "re3ob_adservice_f3_1/traces.parquet",
+    ]
 
 
 @pytest.mark.unit
@@ -69,6 +70,6 @@ def test_download_case_files_records_failures_without_leaving_partial_files(tmp_
 
     summary = download_case_files(["re2ob_cart_cpu_1"], tmp_path, fetcher=flaky_fetcher)
 
-    assert summary.downloaded == len(CASE_TELEMETRY_FILES) - 1
+    assert summary.downloaded == 2
     assert "re2ob_cart_cpu_1/logs.parquet" in summary.failed
     assert not (tmp_path / "re2ob_cart_cpu_1" / "logs.parquet").exists()

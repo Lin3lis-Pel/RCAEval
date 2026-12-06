@@ -30,11 +30,15 @@ class DownloadSummary:
     failed: dict[str, str] = field(default_factory=dict)
 
 
-def make_hf_fetcher(repo_id: str = RCAEVAL_REPO_ID) -> FileFetcher:
-    """Create a Hugging Face dataset file fetcher writing atomically into `local_path`.
+def _is_cached(path: Path, force: bool) -> bool:
+    return not force and path.exists() and path.stat().st_size > 0
 
-    Copies from the HF local cache rather than symlinking into `data/raw/` to avoid
-    Windows symlink permission failures and keep `data/raw/` self-contained for DuckDB.
+
+def make_hf_fetcher(repo_id: str = RCAEVAL_REPO_ID) -> FileFetcher:
+    """Create a Hugging Face dataset file fetcher copying from cache into `local_path`.
+
+    Copies rather than symlinks into `data/raw/` to avoid Windows symlink privilege
+    failures and keep `data/raw/` self-contained for DuckDB queries.
     """
 
     def _fetch(remote_path: str, local_path: Path) -> None:
@@ -71,7 +75,7 @@ def download_cases_index(
 ) -> Path:
     """Download the root `cases.parquet` catalog into `raw_dir/cases.parquet`."""
     target = raw_dir / CASES_INDEX_FILENAME
-    if target.exists() and target.stat().st_size > 0 and not force:
+    if _is_cached(target, force):
         return target
 
     active_fetcher = fetcher or make_hf_fetcher()
@@ -85,7 +89,6 @@ def download_case_files(
     *,
     fetcher: FileFetcher | None = None,
     force: bool = False,
-    telemetry_files: tuple[str, ...] = CASE_TELEMETRY_FILES,
 ) -> DownloadSummary:
     """Download per-case telemetry Parquet files idempotently, recording failures per file."""
     active_fetcher = fetcher or make_hf_fetcher()
@@ -94,11 +97,11 @@ def download_case_files(
     failed: dict[str, str] = {}
 
     for case_id in case_ids:
-        for filename in telemetry_files:
+        for filename in CASE_TELEMETRY_FILES:
             remote_path = f"{case_id}/{filename}"
             local_path = raw_dir / case_id / filename
 
-            if local_path.exists() and local_path.stat().st_size > 0 and not force:
+            if _is_cached(local_path, force):
                 skipped += 1
                 continue
 
