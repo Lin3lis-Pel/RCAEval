@@ -67,7 +67,12 @@ class LogEvent(BaseModel):
 
 
 class TraceSpanEvent(BaseModel):
-    """Telemetry payload published to Kafka topic `telemetry.traces`."""
+    """Telemetry payload published to Kafka topic `telemetry.traces`.
+
+    RCAEval traces store Unix milliseconds in `startTimeMillis`, duration in microseconds
+    (normalized to `duration_ms` on ingest), and nullable status codes (gRPC codes in Online
+    Boutique, frequently null in Train Ticket).
+    """
 
     case_id: str = Field(min_length=1)
     system: str = Field(min_length=1)
@@ -76,8 +81,10 @@ class TraceSpanEvent(BaseModel):
     span_id: str = Field(min_length=1)
     parent_span_id: str | None = None
     service_name: str = Field(min_length=1)
+    method_name: str | None = None
+    operation_name: str | None = None
     duration_ms: float = Field(ge=0.0)
-    status_code: int = Field(ge=0)
+    status_code: int | None = Field(default=None, ge=0)
 
 
 class IncidentAlertData(BaseModel):

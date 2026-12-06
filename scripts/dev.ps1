@@ -1,6 +1,6 @@
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("check", "lint", "format", "typecheck", "test", "up", "up-obs", "down")]
+    [ValidateSet("check", "lint", "format", "typecheck", "test", "integration", "up", "up-obs", "down")]
     [string]$Task = "check"
 )
 
@@ -28,6 +28,9 @@ switch ($Task) {
     }
     "test" {
         Invoke-Checked { uv run --no-sync pytest tests/unit --cov=packages --cov=services --cov-report=term-missing }
+    }
+    "integration" {
+        Invoke-Checked { uv run --no-sync pytest tests/integration -m integration }
     }
     "check" {
         Invoke-Checked { uv run --no-sync ruff check . }

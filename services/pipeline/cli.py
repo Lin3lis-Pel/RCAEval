@@ -12,6 +12,7 @@ from packages.common.config import get_settings
 from packages.common.logging import configure_logging
 from packages.common.schemas import DatasetProfile
 from services.pipeline.downloader import download_case_files, download_cases_index
+from services.pipeline.migrations import DEFAULT_MIGRATIONS_DIR, apply_migrations
 from services.pipeline.splitter import (
     DEFAULT_DEV_MAX_CASES,
     build_split_manifest,
@@ -80,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         "--profile",
         choices=[p.value for p in DatasetProfile],
         default=settings.rca_profile,
-        help="Dataset sizing profile: 'dev' (50 cases) or 'full' (all 360 RE2+RE3 cases).",
+        help="Dataset sizing profile: 'dev' (50 cases) or 'full' (all 239 3-modality RE2+RE3 cases).",
     )
     sync_parser.add_argument(
         "--data-dir",
@@ -92,6 +93,15 @@ def main(argv: list[str] | None = None) -> int:
     sync_parser.add_argument("--dev-max-cases", type=int, default=DEFAULT_DEV_MAX_CASES)
     sync_parser.add_argument("--force", action="store_true")
 
+    migrate_parser = subparsers.add_parser(
+        "migrate", help="Apply pending PostgreSQL schema migrations idempotently."
+    )
+    migrate_parser.add_argument(
+        "--migrations-dir",
+        type=Path,
+        default=DEFAULT_MIGRATIONS_DIR,
+    )
+
     args = parser.parse_args(argv)
     if args.command == "sync":
         sync_dataset(
@@ -101,6 +111,9 @@ def main(argv: list[str] | None = None) -> int:
             dev_max_cases=args.dev_max_cases,
             force=args.force,
         )
+    elif args.command == "migrate":
+        applied = apply_migrations(settings.postgres_dsn, args.migrations_dir)
+        logger.info("migrations_complete", newly_applied=applied)
     return 0
 
 

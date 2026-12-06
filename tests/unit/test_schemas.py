@@ -86,3 +86,24 @@ def test_telemetry_events_reject_negative_duration_and_empty_metrics() -> None:
             duration_ms=-1.5,
             status_code=500,
         )
+
+
+@pytest.mark.unit
+def test_trace_span_accepts_nullable_status_and_operation_metadata() -> None:
+    span = TraceSpanEvent(
+        case_id="re2tt_ts-auth-service_cpu_2",
+        system="tt",
+        timestamp=1706022891000,
+        trace_id="trace-1",
+        span_id="span-1",
+        parent_span_id="span-0",
+        service_name="ts-auth-service",
+        method_name="POST",
+        operation_name="/api/v1/users/login",
+        duration_ms=42.5,
+        status_code=None,
+    )
+
+    assert span.status_code is None
+    assert span.method_name == "POST"
+    assert span.operation_name == "/api/v1/users/login"
