@@ -1,0 +1,44 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Secrets & local env overrides
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+
+# Downloaded datasets, processed artifacts, and large local outputs
+data/raw/
+data/processed/
+data/cache/
+*.parquet
+*.db
+*.duckdb
+*.duckdb.wal
+
+# Notebooks & local EDA outputs
+.ipynb_checkpoints/
+
+# Frontend (Phase 7)
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
