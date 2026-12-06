@@ -51,7 +51,7 @@ docker compose --profile observability up -d
 │   ├── gateway/         # OpenRouter multi-model router, guardrails, cost tracker
 │   └── rag/             # Drain3 log miner, Postgres hybrid retriever & reranker
 ├── services/
-│   ├── pipeline/        # RCAEval DuckDB loader, stratified 80/20 splitter, KB indexer
+│   ├── pipeline/        # RCAEval Parquet loader, stratified 80/20 splitter, Postgres migrations & indexer
 │   ├── streaming/       # Kafka replay producer & streaming anomaly detector
 │   ├── mcp_server/      # Typed MCP tool server over telemetry and KB
 │   └── api/             # FastAPI SSE backend & LangGraph agent orchestrator

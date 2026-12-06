@@ -62,6 +62,47 @@ jobs:
       - name: Run unit tests with coverage
         run: uv run pytest tests/unit --cov=packages --cov=services --cov-report=term-missing
 
+  python-integration-tests:
+    name: Integration Tests (PostgreSQL + pgvector)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: aegis_rca
+          POSTGRES_USER: aegis
+          POSTGRES_PASSWORD: aegis_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --frozen --dev
+
+      - name: Run Postgres integration tests
+        env:
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: aegis_rca
+          POSTGRES_USER: aegis
+          POSTGRES_PASSWORD: aegis_ci_password
+        run: uv run pytest tests/integration -m integration
+
   docker-compose-validate:
     name: Validate Docker Compose
     runs-on: ubuntu-latest
