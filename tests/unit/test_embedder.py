@@ -107,3 +107,33 @@ def test_openrouter_embedder_sanitizes_control_characters_and_empty_inputs() -> 
     embedder.embed_texts(["ok\x00with\x1bctrl", "   "])
 
     assert captured == ["ok with ctrl", "empty"]
+
+
+@pytest.mark.unit
+def test_openrouter_embedder_retries_without_dimensions_on_400_and_truncates_locally() -> None:
+    payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        payloads.append(body)
+        if "dimensions" in body:
+            return httpx.Response(400, json={"error": {"message": "invalid parameter"}})
+        # Return native 1024-dim vector; client must Matryoshka-truncate and L2-normalize to 384d.
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [2.0] * 1024}]})
+
+    embedder = OpenRouterEmbedder(
+        api_key="sk-test-key",
+        dimensions=384,
+        request_delay_seconds=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    vectors = embedder.embed_texts(["fallback dims test"])
+
+    assert len(payloads) == 2
+    assert "dimensions" in payloads[0]
+    assert "dimensions" not in payloads[1]
+    assert len(vectors) == 1
+    assert len(vectors[0]) == 384
+    norm_sq = sum(x * x for x in vectors[0])
+    assert norm_sq == pytest.approx(1.0)

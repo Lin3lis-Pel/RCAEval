@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from packages.rag.retriever import SearchHit, combine_candidates, reciprocal_rank_fusion
+from packages.rag.retriever import (
+    SearchHit,
+    build_lexical_tsquery,
+    combine_candidates,
+    reciprocal_rank_fusion,
+)
 
 
 def _hit(item_id: str, score: float, collection: str = "kb_documents") -> SearchHit:
@@ -114,3 +119,12 @@ def test_combine_candidates_passes_full_candidate_pool_to_reranker_before_top_k_
 
     assert reranker.seen_count == 4
     assert [h.item_id for h in results] == ["target-rank-4", "rank-1"]
+
+
+@pytest.mark.unit
+def test_build_lexical_tsquery_produces_deduplicated_or_terms_without_punctuation() -> None:
+    query = "checkoutservice_cpu (z=18.2) & failed: rpc error! timeout from checkoutservice"
+
+    tsq = build_lexical_tsquery(query, max_terms=6)
+
+    assert tsq == "checkoutservice | cpu | 18 | failed | rpc | error"
