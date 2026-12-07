@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from dataclasses import dataclass
 
@@ -10,6 +11,9 @@ import pandas as pd
 from drain3 import TemplateMiner
 from drain3.masking import MaskingInstruction
 from drain3.template_miner_config import TemplateMinerConfig
+
+# Drain3 logs an INFO line on every miner initialization; silence it to keep CLI output readable.
+logging.getLogger("drain3").setLevel(logging.WARNING)
 
 _ERROR_PATTERN = re.compile(
     r"\b(error|fatal|exception|traceback|timeout|deadlineexceeded|unavailable|refused|failed|"

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import re
+import time
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -13,6 +15,14 @@ DEFAULT_EMBEDDING_DIMENSIONS = 384
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 _PLACEHOLDER_PREFIXES = ("replace_with_", "paste_your_")
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _sanitize_text(text: str) -> str:
+    """Strip ASCII control characters and guarantee non-empty UTF-8 input for embedding APIs."""
+    cleaned = _CONTROL_CHARS_RE.sub(" ", text).strip()
+    return cleaned if cleaned else "empty"
 
 
 class Embedder(Protocol):
@@ -55,8 +65,11 @@ class OpenRouterEmbedder:
         model: str = DEFAULT_EMBEDDING_MODEL,
         dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
         base_url: str = DEFAULT_OPENROUTER_BASE_URL,
-        batch_size: int = 64,
+        batch_size: int = 25,
         timeout_seconds: float = 60.0,
+        max_retries: int = 5,
+        backoff_seconds: float = 2.0,
+        request_delay_seconds: float = 0.3,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         cleaned_key = api_key.strip()
@@ -73,6 +86,9 @@ class OpenRouterEmbedder:
         self._base_url = base_url.rstrip("/")
         self._batch_size = batch_size
         self._timeout = timeout_seconds
+        self._max_retries = max_retries
+        self._backoff_seconds = backoff_seconds
+        self._request_delay_seconds = request_delay_seconds
         self._transport = transport
 
     @property
@@ -101,16 +117,10 @@ class OpenRouterEmbedder:
             transport=self._transport,
         ) as client:
             for start in range(0, len(texts), self._batch_size):
-                batch = list(texts[start : start + self._batch_size])
-                response = client.post(
-                    "/embeddings",
-                    json={
-                        "model": self._model,
-                        "input": batch,
-                        "dimensions": self._dimensions,
-                    },
-                )
-                response.raise_for_status()
+                if start > 0 and self._request_delay_seconds > 0:
+                    time.sleep(self._request_delay_seconds)
+                batch = [_sanitize_text(t) for t in texts[start : start + self._batch_size]]
+                response = self._post_with_retry(client, batch)
                 payload = response.json()
                 items = sorted(payload["data"], key=lambda item: int(item["index"]))
                 if len(items) != len(batch):
@@ -121,3 +131,34 @@ class OpenRouterEmbedder:
                     all_vectors.append(_fit_dimensions(item["embedding"], self._dimensions))
 
         return all_vectors
+
+    def _post_with_retry(self, client: httpx.Client, batch: list[str]) -> httpx.Response:
+        """Retry transient 429/5xx responses with exponential backoff (respecting Retry-After)."""
+        for attempt in range(self._max_retries + 1):
+            response = client.post(
+                "/embeddings",
+                json={
+                    "model": self._model,
+                    "input": batch,
+                    "dimensions": self._dimensions,
+                },
+            )
+            if response.status_code not in _RETRYABLE_STATUS_CODES or attempt == self._max_retries:
+                if response.is_error:
+                    raise httpx.HTTPStatusError(
+                        f"OpenRouter embeddings failed ({response.status_code}): {response.text[:300]}",
+                        request=response.request,
+                        response=response,
+                    )
+                return response
+
+            retry_after = response.headers.get("Retry-After")
+            delay = (
+                float(retry_after)
+                if retry_after and retry_after.replace(".", "", 1).isdigit()
+                else self._backoff_seconds * (2**attempt)
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+        raise RuntimeError("Unreachable retry loop termination")

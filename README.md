@@ -25,6 +25,8 @@ Real friction points hit during development and how each was resolved:
 * **Apache Kafka 3.9.0 KRaft `0.0.0.0` listener rejection:** Binding `KAFKA_LISTENERS` to `0.0.0.0` failed startup validation (`advertised.listeners cannot use nonroutable meta-address 0.0.0.0`). Resolved by using empty-host bind syntax (`PLAINTEXT://:29092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092`).
 * **Windows Hugging Face symlink warnings:** `huggingface_hub` cache symlinking warns/degrades without Windows Developer Mode; resolved by copying atomically via `.part` temp files into `data/raw/`.
 * **Postgres connection hangs when Docker Desktop is closed:** Added explicit `connect_timeout=5` on `psycopg` connections so offline Docker environments fail fast instead of hanging test runs.
+* **OpenRouter `429 Too Many Requests` during bulk log-template embedding:** Upstream `qwen/qwen3-embedding-8b` routes throttled large batches (`>= 40` inputs) and rapid bursts when embedding 1,400+ benign `INFO` Drain3 templates. Resolved by prioritizing error/warning templates first (`error_rate > 0`, capped at 500 templates), truncating oversized log lines to 512 chars, keeping batches `<= 25` with `0.3s` pacing, and adding exponential backoff retry honoring `Retry-After`.
+* **OpenRouter `400 Bad Request` on raw container logs:** Unprintable ASCII control characters inside mined container log templates triggered `400 Bad Request` on `/embeddings`. Resolved by stripping ASCII control characters and guaranteeing non-empty UTF-8 input in `OpenRouterEmbedder` before batching, plus surfacing upstream error bodies on HTTP failures.
 
 ## Quickstart (Local)
 

@@ -31,6 +31,7 @@ def test_openrouter_embedder_batches_requests_and_preserves_index_order() -> Non
         model="qwen/qwen3-embedding-8b",
         dimensions=384,
         batch_size=2,
+        request_delay_seconds=0.0,
         transport=httpx.MockTransport(handler),
     )
 
@@ -57,3 +58,52 @@ def test_openrouter_embedder_rejects_missing_or_placeholder_api_key() -> None:
             model="qwen/qwen3-embedding-8b",
             dimensions=384,
         )
+
+
+@pytest.mark.unit
+def test_openrouter_embedder_retries_on_429_rate_limit() -> None:
+    attempts = 0
+
+    def flaky_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.5] * 384}]})
+
+    embedder = OpenRouterEmbedder(
+        api_key="sk-test-key",
+        model="qwen/qwen3-embedding-8b",
+        dimensions=384,
+        max_retries=3,
+        backoff_seconds=0.0,
+        transport=httpx.MockTransport(flaky_handler),
+    )
+
+    vectors = embedder.embed_texts(["retry test"])
+
+    assert attempts == 3
+    assert len(vectors) == 1
+    assert len(vectors[0]) == 384
+
+
+@pytest.mark.unit
+def test_openrouter_embedder_sanitizes_control_characters_and_empty_inputs() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.extend(body["input"])
+        data = [{"index": i, "embedding": [0.1] * 384} for i in range(len(body["input"]))]
+        return httpx.Response(200, json={"data": data})
+
+    embedder = OpenRouterEmbedder(
+        api_key="sk-test-key",
+        dimensions=384,
+        request_delay_seconds=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    embedder.embed_texts(["ok\x00with\x1bctrl", "   "])
+
+    assert captured == ["ok with ctrl", "empty"]

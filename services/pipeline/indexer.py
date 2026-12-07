@@ -36,6 +36,24 @@ class IndexSummary:
     log_templates_upserted: int
 
 
+def _select_templates_for_embedding(
+    templates: list[LogTemplateRecord],
+    *,
+    max_templates: int = 500,
+) -> list[LogTemplateRecord]:
+    """Prioritize error/warning Drain3 templates over benign INFO noise before embedding.
+
+    Benign high-volume healthcheck/request templates dilute vector recall and consume
+    embedding RPM quota. Selecting all error-bearing templates first (plus highest-volume
+    context templates up to `max_templates`) keeps indexing fast and high-signal.
+    """
+    ordered = sorted(
+        templates,
+        key=lambda t: (t.error_rate == 0.0, -t.error_rate, -t.sample_count, t.template_id),
+    )
+    return ordered[:max_templates]
+
+
 def index_training_knowledge(
     *,
     data_dir: Path,
@@ -43,6 +61,7 @@ def index_training_knowledge(
     embedder: Embedder,
     runbooks_dir: Path = DEFAULT_RUNBOOKS_DIR,
     max_log_rows_per_service: int = 2000,
+    max_templates: int = 500,
 ) -> IndexSummary:
     """Populate PostgreSQL baselines and hybrid RAG tables strictly from the 80% train split."""
     raw_dir = data_dir / "raw"
@@ -87,9 +106,12 @@ def index_training_knowledge(
             )
         )
 
-    merged_templates = merge_template_records(raw_templates)
+    merged_templates = _select_templates_for_embedding(
+        merge_template_records(raw_templates),
+        max_templates=max_templates,
+    )
     template_vecs = embedder.embed_texts(
-        [f"[{t.system}/{t.service}] {t.template_text}" for t in merged_templates]
+        [f"[{t.system}/{t.service}] {t.template_text[:512]}" for t in merged_templates]
     )
     templates_count = upsert_log_templates(dsn, merged_templates, template_vecs)
 
