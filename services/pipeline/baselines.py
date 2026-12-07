@@ -168,3 +168,34 @@ def upsert_baselines(dsn: str, baselines: list[ServiceBaseline]) -> int:
     with psycopg.connect(dsn, connect_timeout=5) as conn, conn.transaction(), conn.cursor() as cur:
         cur.executemany(_UPSERT_BASELINE_SQL, rows)
     return len(rows)
+
+
+def load_baselines(dsn: str) -> dict[BaselineKey, ServiceBaseline]:
+    """Load 80%-split normal service baselines from PostgreSQL `service_baselines`."""
+    baselines: dict[BaselineKey, ServiceBaseline] = {}
+    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT system, service, metric_name, mean, std, p50, p95, p99,
+                   sample_count, source_case_count, source_case_ids
+            FROM service_baselines
+            """
+        )
+        for row in cur.fetchall():
+            baseline = ServiceBaseline(
+                system=str(row[0]),
+                service=str(row[1]),
+                metric_name=str(row[2]),
+                mean=float(row[3]),
+                std=float(row[4]),
+                p50=float(row[5]),
+                p95=float(row[6]),
+                p99=float(row[7]),
+                sample_count=int(row[8]),
+                source_case_count=int(row[9]),
+                source_case_ids=list(row[10] or []),
+            )
+            baselines[BaselineKey(baseline.system, baseline.service, baseline.metric_name)] = (
+                baseline
+            )
+    return baselines

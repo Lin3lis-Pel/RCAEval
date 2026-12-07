@@ -9,11 +9,13 @@ description = "Enterprise Agentic RAG and Real-Time AIOps Root Cause Analysis pl
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
+    "confluent-kafka>=2.6.0",
     "drain3>=0.9.11",
     "httpx>=0.28.0",
     "huggingface-hub>=0.27.0",
     "pandas>=2.2.3",
     "pgvector>=0.3.6",
+    "prometheus-client>=0.21.0",
     "psycopg[binary,pool]>=3.2.3",
     "pyarrow>=18.1.0",
     "pydantic>=2.10.3",
@@ -75,7 +77,7 @@ disallow_untyped_defs = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["drain3.*"]
+module = ["confluent_kafka.*", "drain3.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

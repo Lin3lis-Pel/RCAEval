@@ -15,8 +15,8 @@ from drain3.template_miner_config import TemplateMinerConfig
 # Drain3 logs an INFO line on every miner initialization; silence it to keep CLI output readable.
 logging.getLogger("drain3").setLevel(logging.WARNING)
 
-_ERROR_PATTERN = re.compile(
-    r"\b(error|warn|warning|fatal|exception|traceback|timeout|deadlineexceeded|unavailable|"
+ERROR_LOG_PATTERN = re.compile(
+    r"\b(?:error|warn|warning|fatal|exception|traceback|timeout|deadlineexceeded|unavailable|"
     r"refused|failed|oomkilled|panic|segfault|500|502|503|504)\b",
     re.IGNORECASE,
 )
@@ -61,7 +61,7 @@ def stable_template_id(system: str, service: str, template_text: str) -> str:
 
 
 def _is_error_message(message: str) -> bool:
-    return bool(_ERROR_PATTERN.search(message))
+    return bool(ERROR_LOG_PATTERN.search(message))
 
 
 def mine_log_templates(
