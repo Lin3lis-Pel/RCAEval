@@ -1,0 +1,408 @@
+{
+  "profile": "dev",
+  "test_cases_count": 10,
+  "embedding_model": "qwen/qwen3-embedding-8b",
+  "model_reasoning": "deepseek/deepseek-v4.1-flash-1017",
+  "model_judge": "meta/muse-ember",
+  "total_gateway_cost_usd": 0.023721,
+  "total_gateway_tokens": 72350,
+  "retrieval": [
+    {
+      "mode": "dense",
+      "cases": 10,
+      "service_hit_at_5": 0.9,
+      "fault_hit_at_5": 1.0,
+      "mrr": 0.85
+    },
+    {
+      "mode": "lexical",
+      "cases": 10,
+      "service_hit_at_5": 1.0,
+      "fault_hit_at_5": 1.0,
+      "mrr": 0.7333333333333333
+    },
+    {
+      "mode": "hybrid",
+      "cases": 10,
+      "service_hit_at_5": 1.0,
+      "fault_hit_at_5": 0.9,
+      "mrr": 0.9333333333333332
+    }
+  ],
+  "baseline_rag": [
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "cases": 10,
+      "top1_service_acc": 0.7,
+      "top3_service_acc": 0.7,
+      "fault_acc": 0.3,
+      "mrr": 0.7,
+      "judge_context_relevance": 3.9,
+      "judge_faithfulness": 3.7,
+      "avg_latency_ms": 7994.02334000024,
+      "cost_usd": 0.011055333
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "cases": 10,
+      "top1_service_acc": 0.8,
+      "top3_service_acc": 0.8,
+      "fault_acc": 0.3,
+      "mrr": 0.8,
+      "judge_context_relevance": 4.0,
+      "judge_faithfulness": 3.5,
+      "avg_latency_ms": 7337.541330000386,
+      "cost_usd": 0.01266539476
+    }
+  ],
+  "cases": [
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re2ob_checkoutservice_delay_3",
+      "gt_service": "checkoutservice",
+      "gt_fault": "delay",
+      "predicted_services": [
+        "emailservice",
+        "shippingservice",
+        "paymentservice"
+      ],
+      "predicted_fault": "f2",
+      "top1": false,
+      "top3": false,
+      "fault_ok": false,
+      "judge_relevance": 4.0,
+      "judge_faithfulness": 4.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re2ob_emailservice_cpu_3",
+      "gt_service": "emailservice",
+      "gt_fault": "cpu",
+      "predicted_services": [
+        "emailservice",
+        "adservice",
+        "frontend"
+      ],
+      "predicted_fault": "cpu",
+      "top1": true,
+      "top3": true,
+      "fault_ok": true,
+      "judge_relevance": 5.0,
+      "judge_faithfulness": 5.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re2ob_emailservice_disk_2",
+      "gt_service": "emailservice",
+      "gt_fault": "disk",
+      "predicted_services": [
+        "emailservice",
+        "checkoutservice",
+        "paymentservice"
+      ],
+      "predicted_fault": "f2",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 4.0,
+      "judge_faithfulness": 4.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re2ob_emailservice_mem_3",
+      "gt_service": "emailservice",
+      "gt_fault": "mem",
+      "predicted_services": [
+        "emailservice",
+        "paymentservice",
+        "checkoutservice"
+      ],
+      "predicted_fault": "socket",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 5.0,
+      "judge_faithfulness": 3.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re2ob_emailservice_socket_3",
+      "gt_service": "emailservice",
+      "gt_fault": "socket",
+      "predicted_services": [
+        "emailservice",
+        "checkoutservice",
+        "paymentservice"
+      ],
+      "predicted_fault": "socket",
+      "top1": true,
+      "top3": true,
+      "fault_ok": true,
+      "judge_relevance": 5.0,
+      "judge_faithfulness": 4.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re2ob_recommendationservice_loss_1",
+      "gt_service": "recommendationservice",
+      "gt_fault": "loss",
+      "predicted_services": [],
+      "predicted_fault": "",
+      "top1": false,
+      "top3": false,
+      "fault_ok": false,
+      "judge_relevance": 2.0,
+      "judge_faithfulness": 1.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re2tt_ts-train-service_cpu_2",
+      "gt_service": "ts-train-service",
+      "gt_fault": "cpu",
+      "predicted_services": [],
+      "predicted_fault": "",
+      "top1": false,
+      "top3": false,
+      "fault_ok": false,
+      "judge_relevance": 2.0,
+      "judge_faithfulness": 1.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re3ob_adservice_f3_2",
+      "gt_service": "adservice",
+      "gt_fault": "f3",
+      "predicted_services": [
+        "adservice",
+        "paymentservice",
+        "redis"
+      ],
+      "predicted_fault": "f5",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 4.0,
+      "judge_faithfulness": 5.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re3ob_currencyservice_f1_1",
+      "gt_service": "currencyservice",
+      "gt_fault": "f1",
+      "predicted_services": [
+        "currencyservice",
+        "redis",
+        "frontend"
+      ],
+      "predicted_fault": "mem",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 4.0,
+      "judge_faithfulness": 5.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "0-Shot Hybrid RAG",
+      "case_id": "re3tt_ts-auth-service_f1_1",
+      "gt_service": "ts-auth-service",
+      "gt_fault": "f1",
+      "predicted_services": [
+        "ts-auth-service",
+        "ts-verification-code-service",
+        "ts-order-service"
+      ],
+      "predicted_fault": "f1",
+      "top1": true,
+      "top3": true,
+      "fault_ok": true,
+      "judge_relevance": 4.0,
+      "judge_faithfulness": 5.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re2ob_checkoutservice_delay_3",
+      "gt_service": "checkoutservice",
+      "gt_fault": "delay",
+      "predicted_services": [
+        "emailservice",
+        "shippingservice",
+        "paymentservice"
+      ],
+      "predicted_fault": "f2",
+      "top1": false,
+      "top3": false,
+      "fault_ok": false,
+      "judge_relevance": 5.0,
+      "judge_faithfulness": 4.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re2ob_emailservice_cpu_3",
+      "gt_service": "emailservice",
+      "gt_fault": "cpu",
+      "predicted_services": [
+        "emailservice",
+        "checkoutservice",
+        "frontend"
+      ],
+      "predicted_fault": "cpu",
+      "top1": true,
+      "top3": true,
+      "fault_ok": true,
+      "judge_relevance": 5.0,
+      "judge_faithfulness": 3.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re2ob_emailservice_disk_2",
+      "gt_service": "emailservice",
+      "gt_fault": "disk",
+      "predicted_services": [
+        "emailservice",
+        "checkoutservice",
+        "paymentservice"
+      ],
+      "predicted_fault": "f2",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 4.0,
+      "judge_faithfulness": 3.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re2ob_emailservice_mem_3",
+      "gt_service": "emailservice",
+      "gt_fault": "mem",
+      "predicted_services": [
+        "emailservice",
+        "checkoutservice",
+        "frontend"
+      ],
+      "predicted_fault": "socket",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 5.0,
+      "judge_faithfulness": 3.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re2ob_emailservice_socket_3",
+      "gt_service": "emailservice",
+      "gt_fault": "socket",
+      "predicted_services": [
+        "emailservice",
+        "checkoutservice",
+        "frontend"
+      ],
+      "predicted_fault": "socket",
+      "top1": true,
+      "top3": true,
+      "fault_ok": true,
+      "judge_relevance": 5.0,
+      "judge_faithfulness": 4.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re2ob_recommendationservice_loss_1",
+      "gt_service": "recommendationservice",
+      "gt_fault": "loss",
+      "predicted_services": [],
+      "predicted_fault": "",
+      "top1": false,
+      "top3": false,
+      "fault_ok": false,
+      "judge_relevance": 2.0,
+      "judge_faithfulness": 1.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re2tt_ts-train-service_cpu_2",
+      "gt_service": "ts-train-service",
+      "gt_fault": "cpu",
+      "predicted_services": [
+        "ts-train-service",
+        "ts-travel2-service",
+        "ts-basic-service"
+      ],
+      "predicted_fault": "socket",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 2.0,
+      "judge_faithfulness": 4.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re3ob_adservice_f3_2",
+      "gt_service": "adservice",
+      "gt_fault": "f3",
+      "predicted_services": [
+        "adservice",
+        "frontend",
+        "redis"
+      ],
+      "predicted_fault": "f5",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 4.0,
+      "judge_faithfulness": 4.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re3ob_currencyservice_f1_1",
+      "gt_service": "currencyservice",
+      "gt_fault": "f1",
+      "predicted_services": [
+        "currencyservice",
+        "frontend",
+        "frontend-external"
+      ],
+      "predicted_fault": "mem",
+      "top1": true,
+      "top3": true,
+      "fault_ok": false,
+      "judge_relevance": 3.0,
+      "judge_faithfulness": 5.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    },
+    {
+      "variant": "2-Shot Hybrid RAG",
+      "case_id": "re3tt_ts-auth-service_f1_1",
+      "gt_service": "ts-auth-service",
+      "gt_fault": "f1",
+      "predicted_services": [
+        "ts-auth-service",
+        "ts-verification-code-service",
+        "ts-order-service"
+      ],
+      "predicted_fault": "f1",
+      "top1": true,
+      "top3": true,
+      "fault_ok": true,
+      "judge_relevance": 5.0,
+      "judge_faithfulness": 4.0,
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    }
+  ]
+}

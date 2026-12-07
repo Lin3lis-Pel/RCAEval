@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -22,6 +23,28 @@ ALL_COLLECTIONS: tuple[CollectionName, ...] = (
     "historical_postmortems",
     "log_templates",
 )
+
+_TSQUERY_TOKEN_RE = re.compile(r"[A-Za-z0-9]{2,}")
+_TSQUERY_STOPWORDS = frozenset(
+    {"the", "and", "for", "with", "from", "that", "this", "into", "before", "after", "not"}
+)
+
+
+def build_lexical_tsquery(query: str, *, max_terms: int = 12) -> str:
+    """Convert free-text SRE queries into an OR-combined `tsquery` for BM25-style overlap ranking.
+
+    PostgreSQL `websearch_to_tsquery` defaults to AND across every term, which returns zero
+    matches on multi-symptom queries (e.g., 15+ metric/log tokens). Joining unique sanitized
+    tokens with `|` lets `ts_rank_cd` score partial-to-full keyword overlap cleanly.
+    """
+    seen: list[str] = []
+    for raw in _TSQUERY_TOKEN_RE.findall(query.lower()):
+        if raw in _TSQUERY_STOPWORDS or raw in seen:
+            continue
+        seen.append(raw)
+        if len(seen) >= max_terms:
+            break
+    return " | ".join(seen)
 
 
 @dataclass(frozen=True)
@@ -116,10 +139,10 @@ _COLLECTION_SPECS: dict[CollectionName, _CollectionQuerySpec] = {
         """,
         lexical_sql="""
             SELECT doc_id, title, content,
-                   ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) AS score,
+                   ts_rank_cd(content_tsv, to_tsquery('english', %s)) AS score,
                    doc_type, system, fault_category, source_path
             FROM kb_documents
-            WHERE content_tsv @@ websearch_to_tsquery('english', %s)
+            WHERE content_tsv @@ to_tsquery('english', %s)
               AND (%s::text IS NULL OR system IS NULL OR system = 'all' OR system = %s)
             ORDER BY score DESC
             LIMIT %s
@@ -140,10 +163,10 @@ _COLLECTION_SPECS: dict[CollectionName, _CollectionQuerySpec] = {
         lexical_sql="""
             SELECT case_id, root_cause_service || ' (' || fault || ')' AS title,
                    summary,
-                   ts_rank_cd(summary_tsv, websearch_to_tsquery('english', %s)) AS score,
+                   ts_rank_cd(summary_tsv, to_tsquery('english', %s)) AS score,
                    system, root_cause_service, fault, symptom_fingerprint
             FROM historical_postmortems
-            WHERE summary_tsv @@ websearch_to_tsquery('english', %s)
+            WHERE summary_tsv @@ to_tsquery('english', %s)
               AND (%s::text IS NULL OR system = %s)
             ORDER BY score DESC
             LIMIT %s
@@ -164,10 +187,10 @@ _COLLECTION_SPECS: dict[CollectionName, _CollectionQuerySpec] = {
         lexical_sql="""
             SELECT template_id, service || ':' || template_id AS title,
                    template_text,
-                   ts_rank_cd(template_tsv, websearch_to_tsquery('english', %s)) AS score,
+                   ts_rank_cd(template_tsv, to_tsquery('english', %s)) AS score,
                    system, service, sample_count, error_rate
             FROM log_templates
-            WHERE template_tsv @@ websearch_to_tsquery('english', %s)
+            WHERE template_tsv @@ to_tsquery('english', %s)
               AND (%s::text IS NULL OR system = %s)
             ORDER BY score DESC
             LIMIT %s
@@ -410,6 +433,8 @@ class HybridRetriever:
         dense_hits: list[SearchHit] = []
         lexical_hits: list[SearchHit] = []
 
+        lexical_query = build_lexical_tsquery(query) if mode in ("lexical", "hybrid") else ""
+
         with psycopg.connect(self._dsn, connect_timeout=5) as conn, conn.cursor() as cur:
             for collection in collections:
                 spec = _COLLECTION_SPECS[collection]
@@ -419,10 +444,10 @@ class HybridRetriever:
                         (query_vec_literal, system, system, query_vec_literal, candidate_limit),
                     )
                     dense_hits.extend(spec.row_mapper(row) for row in cur.fetchall())
-                if mode in ("lexical", "hybrid"):
+                if lexical_query:
                     cur.execute(
                         spec.lexical_sql,
-                        (query, query, system, system, candidate_limit),
+                        (lexical_query, lexical_query, system, system, candidate_limit),
                     )
                     lexical_hits.extend(spec.row_mapper(row) for row in cur.fetchall())
 

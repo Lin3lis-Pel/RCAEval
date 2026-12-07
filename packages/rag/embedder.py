@@ -133,16 +133,23 @@ class OpenRouterEmbedder:
         return all_vectors
 
     def _post_with_retry(self, client: httpx.Client, batch: list[str]) -> httpx.Response:
-        """Retry transient 429/5xx responses with exponential backoff (respecting Retry-After)."""
+        """Retry transient 429/5xx responses and strip `dimensions` if a route rejects it.
+
+        Some OpenRouter upstream providers for Qwen3 Embedding reject the optional `dimensions`
+        hint with HTTP 400; retrying without `dimensions` and applying local Matryoshka
+        truncation + L2 normalization keeps behavior consistent across all provider routes.
+        """
+        include_dimensions = True
         for attempt in range(self._max_retries + 1):
-            response = client.post(
-                "/embeddings",
-                json={
-                    "model": self._model,
-                    "input": batch,
-                    "dimensions": self._dimensions,
-                },
-            )
+            payload: dict[str, object] = {"model": self._model, "input": batch}
+            if include_dimensions:
+                payload["dimensions"] = self._dimensions
+
+            response = client.post("/embeddings", json=payload)
+            if response.status_code == 400 and include_dimensions:
+                include_dimensions = False
+                continue
+
             if response.status_code not in _RETRYABLE_STATUS_CODES or attempt == self._max_retries:
                 if response.is_error:
                     raise httpx.HTTPStatusError(

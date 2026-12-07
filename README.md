@@ -31,6 +31,29 @@ Real friction points hit during development and how each was resolved:
 * **Postgres connection hangs when Docker Desktop is closed:** Added explicit `connect_timeout=5` on `psycopg` connections so offline Docker environments fail fast instead of hanging test runs.
 * **OpenRouter `429 Too Many Requests` during bulk log-template embedding:** Upstream `qwen/qwen3-embedding-8b` routes throttled large batches (`>= 40` inputs) and rapid bursts when embedding 1,400+ benign `INFO` Drain3 templates. Resolved by prioritizing error/warning templates first (`error_rate > 0`, capped at 500 templates), truncating oversized log lines to 512 chars, keeping batches `<= 25` with `0.3s` pacing, and adding exponential backoff retry honoring `Retry-After`.
 * **OpenRouter `400 Bad Request` on raw container logs:** Unprintable ASCII control characters inside mined container log templates triggered `400 Bad Request` on `/embeddings`. Resolved by stripping ASCII control characters and guaranteeing non-empty UTF-8 input in `OpenRouterEmbedder` before batching, plus surfacing upstream error bodies on HTTP failures.
+* **OpenRouter upstream route inconsistency on `dimensions` hint:** One upstream provider route for `qwen/qwen3-embedding-8b` rejected the optional `"dimensions": 384` parameter with HTTP 400 while sibling routes accepted it. Resolved by retrying cleanly without `"dimensions"` on HTTP 400 and applying local Matryoshka 384d truncation + L2 normalization consistently across all providers.
+* **PostgreSQL `websearch_to_tsquery` AND-starvation on long SRE queries:** Multi-symptom telemetry queries (~20 tokens) returned `0%` lexical recall because `websearch_to_tsquery` implicitly ANDs every term. Resolved by converting queries into deduplicated OR-joined `to_tsquery` tokens (`build_lexical_tsquery`), lifting Lexical `Service Hit@5` from `0%` to `100%` and boosting Hybrid RRF `MRR` to `93%`.
+* **Reasoning models exhausting `max_tokens` in chain-of-thought:** Both `deepseek/deepseek-v4.1-flash-1017` and `meta/muse-ember` allocate completion tokens to internal reasoning first, returning empty `content` when capped at `160–220` tokens. Resolved by setting `max_tokens=2048` with OpenRouter `reasoning: {"effort": "low"}` in `packages/gateway/client.py`.
+
+## Phase 2 Baseline Benchmark (Pre-Agentic Hybrid RAG)
+Before introducing Kafka live replay (Phase 3) and the LangGraph Agentic RAG + MCP loop (Phases 4–5), we benchmarked standard **Hybrid RAG** strictly read-only on the **10 held-out unseen `dev` incidents** (7 RE2 + 3 RE3, zero leakage; total OpenRouter spend: **`$0.0237`**):
+
+![Phase 2 Baseline Benchmark](docs/assets/baseline_rag_benchmark.png)
+
+### Retrieval Mode Comparison (`pgvector` HNSW + `tsvector` GIN)
+| Retrieval Mode | Service Hit@5 | Fault Hit@5 | Service MRR |
+| :--- | :---: | :---: | :---: |
+| **Dense (`qwen/qwen3-embedding-8b`, 384d)** | 90% | 100% | 85% |
+| **Lexical (`tsvector` OR `to_tsquery`)** | 100% | 100% | 73% |
+| **Hybrid (Reciprocal Rank Fusion)** | **100%** | 90% | **93%** |
+
+### Standard Hybrid RAG Baseline (`deepseek/deepseek-v4.1-flash-1017`, Judge: `meta/muse-ember`)
+| Variant | Top-1 Service | Top-3 Service | Fault Acc | Service MRR | Judge Relevance | Judge Faithfulness | Avg Latency | Cost (10 cases) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **0-Shot Hybrid RAG** | 70% | 70% | 30% | 0.70 | 3.9 / 5 | **3.7 / 5** | 8.0s | $0.011 |
+| **2-Shot Hybrid RAG** | **80%** | **80%** | 30% | **0.80** | **4.0 / 5** | 3.5 / 5 | 7.3s | $0.013 |
+
+> **Key Takeaway:** Hybrid RRF retrieval hits **100% Service Hit@5 / 93% MRR**, and 2-shot standard RAG already reaches **80% Top-1 root-cause service localization**—but stalls at **30% Fault Classification Accuracy** because single-shot RAG cannot walk distributed trace spans (`parentSpanID -> spanID`), inspect full per-service metric series, or drill into raw stack traces. This establishes our quantitative baseline for Phase 5 **Agentic RAG + MCP Tools**.
 
 ## Quickstart (Local)
 
