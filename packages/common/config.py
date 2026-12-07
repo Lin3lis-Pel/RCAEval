@@ -39,9 +39,11 @@ class Settings(BaseSettings):
     # OpenRouter Multi-Model Gateway
     openrouter_api_key: SecretStr = SecretStr("")
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    model_fast: str = "qwen/qwen-2.5-72b-instruct"
+    model_fast: str = "xiaomi/mimo-v2.6-flash"
     model_reasoning: str = "deepseek/deepseek-chat"
     model_judge: str = "anthropic/claude-3.5-sonnet"
+    embedding_model: str = "qwen/qwen3-embedding-8b"
+    embedding_dimensions: int = Field(default=384, ge=64, le=4096)
     # Hard per-run budget cap prevents runaway agent loops from accumulating unexpected API spend.
     max_cost_usd: float = Field(default=0.25, gt=0.0, le=100.0)
 
