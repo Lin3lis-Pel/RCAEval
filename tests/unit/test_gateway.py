@@ -127,3 +127,51 @@ def test_gateway_falls_back_to_secondary_model_on_429() -> None:
     assert tried_models == ["deepseek/deepseek-v4.1-flash-1017", "xiaomi/mimo-v2.6-flash"]
     assert resp.model == "xiaomi/mimo-v2.6-flash"
     assert resp.content == "fallback ok"
+
+
+@pytest.mark.unit
+def test_gateway_embed_redacts_pii_shares_budget_and_handles_400_dimensions_fallback() -> None:
+    captured_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/embeddings")
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        if "dimensions" in body:
+            return httpx.Response(400, json={"error": {"message": "invalid dimensions"}})
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "data": [{"index": 0, "embedding": [3.0] * 1024}],
+                "usage": {"total_tokens": 42, "cost": 0.03},
+            },
+        )
+
+    gateway = OpenRouterGateway(
+        _make_config(max_cost_usd=0.025),
+        backoff_seconds=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    emb = gateway.embed(
+        ["ERROR user@example.com from 10.0.0.5\x00key sk-or-v1-abc123456"],
+        model="qwen/qwen3-embedding-8b",
+        dimensions=384,
+        request_delay_seconds=0.0,
+    )
+
+    assert len(captured_payloads) == 2
+    sent_text = str(captured_payloads[1]["input"][0])  # type: ignore[index]
+    assert "user@example.com" not in sent_text
+    assert "10.0.0.5" not in sent_text
+    assert "sk-or-v1-abc123456" not in sent_text
+    assert "\x00" not in sent_text
+    assert len(emb.vectors) == 1
+    assert len(emb.vectors[0]) == 384
+    assert sum(x * x for x in emb.vectors[0]) == pytest.approx(1.0)
+    assert gateway.total_cost_usd == pytest.approx(0.03)
+
+    # Subsequent chat OR embed call must be blocked by the shared USD cap.
+    with pytest.raises(BudgetExceededError):
+        gateway.embed(["second batch"], request_delay_seconds=0.0)

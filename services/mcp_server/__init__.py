@@ -1,1 +1,1 @@
-"""Typed MCP tool server exposing telemetry and knowledge base queries."""
+"""Read-only Model Context Protocol (MCP) diagnostic tool server for AegisRCA."""

@@ -2,18 +2,33 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 import httpx
+from prometheus_client import Counter
 
 from packages.common.config import Settings
 
+GATEWAY_REQUESTS_TOTAL = Counter(
+    "aegis_gateway_requests_total",
+    "Total OpenRouter gateway requests by endpoint, tier, model, and status.",
+    ["endpoint", "tier", "model", "status"],
+)
+GATEWAY_COST_USD_TOTAL = Counter(
+    "aegis_gateway_cost_usd_total",
+    "Cumulative USD spend recorded by the OpenRouter gateway.",
+    ["endpoint", "tier"],
+)
+
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _PLACEHOLDER_PREFIXES = ("replace_with_", "paste_your_")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 _PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "[REDACTED_API_KEY]"),
@@ -37,7 +52,7 @@ class ModelTier(StrEnum):
 
 @dataclass(frozen=True)
 class GatewayConfig:
-    """Configuration for OpenRouter model tiers and spend caps."""
+    """Configuration for OpenRouter model tiers, embeddings, and spend caps."""
 
     api_key: str
     base_url: str
@@ -45,6 +60,8 @@ class GatewayConfig:
     model_reasoning: str
     model_judge: str
     max_cost_usd: float = 0.25
+    embedding_model: str = "qwen/qwen3-embedding-8b"
+    embedding_dimensions: int = 384
 
     @classmethod
     def from_settings(cls, settings: Settings) -> GatewayConfig:
@@ -55,6 +72,8 @@ class GatewayConfig:
             model_reasoning=settings.model_reasoning,
             model_judge=settings.model_judge,
             max_cost_usd=settings.max_cost_usd,
+            embedding_model=settings.embedding_model,
+            embedding_dimensions=settings.embedding_dimensions,
         )
 
 
@@ -72,12 +91,51 @@ class ChatResponse:
     latency_ms: float
 
 
+@dataclass(frozen=True)
+class EmbeddingResponse:
+    """Normalized embedding response with fitted vectors, token count, cost, and latency."""
+
+    model: str
+    vectors: list[list[float]]
+    total_tokens: int
+    cost_usd: float
+    latency_ms: float
+
+
 def redact_sensitive_text(text: str) -> str:
     """Scrub API keys, bearer tokens, email addresses, and raw IPv4s before outbound API calls."""
     scrubbed = text
     for pattern, replacement in _PII_PATTERNS:
         scrubbed = pattern.sub(replacement, scrubbed)
     return scrubbed
+
+
+def sanitize_embedding_text(text: str) -> str:
+    """Redact PII, strip ASCII control characters, and guarantee non-empty embedding input."""
+    redacted = redact_sensitive_text(text)
+    cleaned = _CONTROL_CHARS_RE.sub(" ", redacted).strip()
+    return cleaned if cleaned else "empty"
+
+
+def fit_embedding_dimensions(vector: Sequence[float], target_dims: int) -> list[float]:
+    """Ensure every embedding vector matches PostgreSQL `vector(D)` width.
+
+    Some OpenRouter embedding routes ignore the optional `dimensions` hint and return the
+    model's native width. For Matryoshka-trained models (Qwen3 Embedding, text-embedding-3),
+    truncating the leading `target_dims` entries and re-normalizing preserves cosine geometry.
+    """
+    if len(vector) < target_dims:
+        raise ValueError(
+            f"Embedding vector length {len(vector)} is smaller than configured dimensions {target_dims}"
+        )
+    if len(vector) == target_dims:
+        return [float(x) for x in vector]
+
+    truncated = [float(x) for x in vector[:target_dims]]
+    norm = math.sqrt(sum(x * x for x in truncated))
+    if norm == 0.0:
+        return truncated
+    return [x / norm for x in truncated]
 
 
 class OpenRouterGateway:
@@ -130,6 +188,19 @@ class OpenRouterGateway:
         # Preserve order while deduplicating identical model slugs.
         return list(dict.fromkeys(candidates))
 
+    def _assert_budget(self) -> None:
+        if self._total_cost_usd >= self._config.max_cost_usd:
+            raise BudgetExceededError(
+                f"Gateway spend (${self._total_cost_usd:.4f}) reached cap "
+                f"(${self._config.max_cost_usd:.4f})"
+            )
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+
     def chat(
         self,
         *,
@@ -141,24 +212,16 @@ class OpenRouterGateway:
         reasoning_effort: str | None = "low",
     ) -> ChatResponse:
         """Send a redacted chat completion through the tier's fallback chain under budget caps."""
-        if self._total_cost_usd >= self._config.max_cost_usd:
-            raise BudgetExceededError(
-                f"Gateway spend (${self._total_cost_usd:.4f}) reached cap "
-                f"(${self._config.max_cost_usd:.4f})"
-            )
+        self._assert_budget()
 
         redacted_messages = [
             {"role": m["role"], "content": redact_sensitive_text(m["content"])} for m in messages
         ]
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-        }
 
         last_error: Exception | None = None
         with httpx.Client(
             base_url=self._base_url,
-            headers=headers,
+            headers=self._headers(),
             timeout=self._timeout,
             transport=self._transport,
         ) as client:
@@ -176,7 +239,7 @@ class OpenRouterGateway:
 
                 try:
                     start = time.perf_counter()
-                    response = self._post_with_retry(client, payload)
+                    response = self._post_with_retry(client, "/chat/completions", payload)
                     latency_ms = (time.perf_counter() - start) * 1000.0
                     data = response.json()
                     content = str(data["choices"][0]["message"]["content"] or "")
@@ -187,12 +250,20 @@ class OpenRouterGateway:
                         usage.get("total_tokens") or (prompt_tokens + completion_tokens)
                     )
                     cost_usd = float(usage.get("cost") or 0.0)
+                    resolved_model = str(data.get("model") or model)
 
                     self._total_tokens += total_tokens
                     self._total_cost_usd += cost_usd
+                    GATEWAY_REQUESTS_TOTAL.labels(
+                        endpoint="chat", tier=tier.value, model=resolved_model, status="ok"
+                    ).inc()
+                    if cost_usd > 0:
+                        GATEWAY_COST_USD_TOTAL.labels(endpoint="chat", tier=tier.value).inc(
+                            cost_usd
+                        )
 
                     return ChatResponse(
-                        model=str(data.get("model") or model),
+                        model=resolved_model,
                         tier=tier,
                         content=content,
                         prompt_tokens=prompt_tokens,
@@ -202,6 +273,9 @@ class OpenRouterGateway:
                         latency_ms=latency_ms,
                     )
                 except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+                    GATEWAY_REQUESTS_TOTAL.labels(
+                        endpoint="chat", tier=tier.value, model=model, status="error"
+                    ).inc()
                     last_error = exc
                     continue
 
@@ -209,25 +283,159 @@ class OpenRouterGateway:
             f"All models in tier '{tier.value}' failed. Last error: {last_error}"
         ) from last_error
 
-    def _post_with_retry(self, client: httpx.Client, payload: dict[str, Any]) -> httpx.Response:
+    def embed(
+        self,
+        texts: Sequence[str],
+        *,
+        model: str | None = None,
+        dimensions: int | None = None,
+        batch_size: int = 25,
+        request_delay_seconds: float = 0.3,
+    ) -> EmbeddingResponse:
+        """Embed texts through OpenRouter with PII redaction, budget tracking, and 400 fallback."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        resolved_model = model or self._config.embedding_model
+        target_dims = dimensions if dimensions is not None else self._config.embedding_dimensions
+        if not texts:
+            return EmbeddingResponse(
+                model=resolved_model,
+                vectors=[],
+                total_tokens=0,
+                cost_usd=0.0,
+                latency_ms=0.0,
+            )
+
+        self._assert_budget()
+
+        all_vectors: list[list[float]] = []
+        total_tokens = 0
+        total_cost = 0.0
+        start = time.perf_counter()
+
+        with httpx.Client(
+            base_url=self._base_url,
+            headers=self._headers(),
+            timeout=self._timeout,
+            transport=self._transport,
+        ) as client:
+            for offset in range(0, len(texts), batch_size):
+                if offset > 0:
+                    self._assert_budget()
+                    if request_delay_seconds > 0:
+                        time.sleep(request_delay_seconds)
+
+                batch = [sanitize_embedding_text(t) for t in texts[offset : offset + batch_size]]
+                try:
+                    response = self._post_embeddings_batch(
+                        client, batch=batch, model=resolved_model, dimensions=target_dims
+                    )
+                    payload = response.json()
+                    items = sorted(payload["data"], key=lambda item: int(item["index"]))
+                    if len(items) != len(batch):
+                        raise RuntimeError(
+                            f"Expected {len(batch)} embeddings from OpenRouter, received {len(items)}"
+                        )
+                    for item in items:
+                        all_vectors.append(fit_embedding_dimensions(item["embedding"], target_dims))
+
+                    usage = payload.get("usage") or {}
+                    batch_tokens = int(usage.get("total_tokens") or 0)
+                    batch_cost = float(usage.get("cost") or 0.0)
+                    total_tokens += batch_tokens
+                    total_cost += batch_cost
+                    self._total_tokens += batch_tokens
+                    self._total_cost_usd += batch_cost
+                    GATEWAY_REQUESTS_TOTAL.labels(
+                        endpoint="embeddings",
+                        tier="embedding",
+                        model=resolved_model,
+                        status="ok",
+                    ).inc()
+                    if batch_cost > 0:
+                        GATEWAY_COST_USD_TOTAL.labels(endpoint="embeddings", tier="embedding").inc(
+                            batch_cost
+                        )
+                except Exception:
+                    GATEWAY_REQUESTS_TOTAL.labels(
+                        endpoint="embeddings",
+                        tier="embedding",
+                        model=resolved_model,
+                        status="error",
+                    ).inc()
+                    raise
+
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        return EmbeddingResponse(
+            model=resolved_model,
+            vectors=all_vectors,
+            total_tokens=total_tokens,
+            cost_usd=total_cost,
+            latency_ms=latency_ms,
+        )
+
+    def _post_embeddings_batch(
+        self,
+        client: httpx.Client,
+        *,
+        batch: list[str],
+        model: str,
+        dimensions: int,
+    ) -> httpx.Response:
+        """Retry transient 429/5xx responses and strip `dimensions` if a route rejects it.
+
+        Some OpenRouter upstream providers for Qwen3 Embedding reject the optional `dimensions`
+        hint with HTTP 400; retrying without `dimensions` and applying local Matryoshka
+        truncation + L2 normalization keeps behavior consistent across all provider routes.
+        """
+        include_dimensions = True
         for attempt in range(self._max_retries + 1):
-            response = client.post("/chat/completions", json=payload)
+            payload: dict[str, Any] = {"model": model, "input": batch}
+            if include_dimensions:
+                payload["dimensions"] = dimensions
+
+            response = client.post("/embeddings", json=payload)
+            if response.status_code == 400 and include_dimensions:
+                include_dimensions = False
+                continue
+
             if response.status_code not in _RETRYABLE_STATUS_CODES or attempt == self._max_retries:
                 if response.is_error:
                     raise httpx.HTTPStatusError(
-                        f"OpenRouter chat failed ({response.status_code}): {response.text[:250]}",
+                        f"OpenRouter embeddings failed ({response.status_code}): {response.text[:300]}",
                         request=response.request,
                         response=response,
                     )
                 return response
 
-            retry_after = response.headers.get("Retry-After")
-            delay = (
-                float(retry_after)
-                if retry_after and retry_after.replace(".", "", 1).isdigit()
-                else self._backoff_seconds * (2**attempt)
-            )
-            if delay > 0:
-                time.sleep(delay)
+            self._sleep_for_retry(response, attempt)
+
+        raise RuntimeError("Unreachable embedding retry termination")
+
+    def _post_with_retry(
+        self, client: httpx.Client, path: str, payload: dict[str, Any]
+    ) -> httpx.Response:
+        for attempt in range(self._max_retries + 1):
+            response = client.post(path, json=payload)
+            if response.status_code not in _RETRYABLE_STATUS_CODES or attempt == self._max_retries:
+                if response.is_error:
+                    raise httpx.HTTPStatusError(
+                        f"OpenRouter {path} failed ({response.status_code}): {response.text[:250]}",
+                        request=response.request,
+                        response=response,
+                    )
+                return response
+
+            self._sleep_for_retry(response, attempt)
 
         raise RuntimeError("Unreachable retry termination")
+
+    def _sleep_for_retry(self, response: httpx.Response, attempt: int) -> None:
+        retry_after = response.headers.get("Retry-After")
+        delay = (
+            float(retry_after)
+            if retry_after and retry_after.replace(".", "", 1).isdigit()
+            else self._backoff_seconds * (2**attempt)
+        )
+        if delay > 0:
+            time.sleep(delay)

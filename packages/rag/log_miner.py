@@ -43,7 +43,8 @@ class LogTemplateRecord:
     error_rate: float
 
 
-def _build_miner() -> TemplateMiner:
+def build_drain3_miner() -> TemplateMiner:
+    """Create a configured Drain3 `TemplateMiner` with standard SRE token masking."""
     config = TemplateMinerConfig()
     config.drain_sim_th = 0.5
     config.drain_depth = 4
@@ -60,8 +61,13 @@ def stable_template_id(system: str, service: str, template_text: str) -> str:
     return f"tpl_{digest[:16]}"
 
 
-def _is_error_message(message: str) -> bool:
+def is_error_log(message: str) -> bool:
+    """Return True if a log line contains error, exception, timeout, or 5xx indicators."""
     return bool(ERROR_LOG_PATTERN.search(message))
+
+
+_build_miner = build_drain3_miner
+_is_error_message = is_error_log
 
 
 def mine_log_templates(

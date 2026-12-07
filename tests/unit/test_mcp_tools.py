@@ -1,0 +1,330 @@
+"""Seam tests for the 5 typed read-only MCP diagnostic tools."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import pytest
+
+from packages.rag.retriever import ALL_COLLECTIONS, CollectionName, RetrievalMode, SearchHit
+from services.mcp_server.server import create_mcp_server
+from services.mcp_server.tools import (
+    DiagnosticToolkit,
+    LiveLogRow,
+    LiveMetricRow,
+    LiveTraceRow,
+)
+from services.pipeline.baselines import BaselineKey, ServiceBaseline
+
+
+class _FakeTelemetryRepository:
+    """In-memory telemetry store implementing the repository seam for fast deterministic tests."""
+
+    def __init__(
+        self,
+        *,
+        baselines: dict[BaselineKey, ServiceBaseline] | None = None,
+        metrics: list[LiveMetricRow] | None = None,
+        traces: list[LiveTraceRow] | None = None,
+        logs: list[LiveLogRow] | None = None,
+    ) -> None:
+        self._baselines = baselines or {}
+        self._metrics = metrics or []
+        self._traces = traces or []
+        self._logs = logs or []
+
+    def fetch_baselines(self, system: str) -> dict[BaselineKey, ServiceBaseline]:
+        return {k: v for k, v in self._baselines.items() if k.system == system}
+
+    def fetch_live_metrics(
+        self,
+        case_id: str,
+        *,
+        service: str | None = None,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+    ) -> list[LiveMetricRow]:
+        return [
+            r
+            for r in self._metrics
+            if r.case_id == case_id
+            and (service is None or r.service == service)
+            and (start_ts is None or r.ts >= start_ts)
+            and (end_ts is None or r.ts <= end_ts)
+        ]
+
+    def fetch_live_traces(
+        self,
+        case_id: str,
+        *,
+        service: str | None = None,
+        start_ts_ms: int | None = None,
+        end_ts_ms: int | None = None,
+    ) -> list[LiveTraceRow]:
+        return [
+            r
+            for r in self._traces
+            if r.case_id == case_id
+            and (service is None or r.service_name == service)
+            and (start_ts_ms is None or r.start_time_ms >= start_ts_ms)
+            and (end_ts_ms is None or r.start_time_ms <= end_ts_ms)
+        ]
+
+    def fetch_live_logs(
+        self,
+        case_id: str,
+        *,
+        service: str | None = None,
+        query: str | None = None,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        limit: int = 2000,
+    ) -> list[LiveLogRow]:
+        terms = [t.lower() for t in (query or "").split() if len(t) >= 2]
+        rows = [
+            r
+            for r in self._logs
+            if r.case_id == case_id
+            and (service is None or r.container_name == service)
+            and (start_ts is None or r.ts >= start_ts)
+            and (end_ts is None or r.ts <= end_ts)
+            and (not terms or any(term in r.message.lower() for term in terms))
+        ]
+        return rows[:limit]
+
+
+class _FakeRetriever:
+    def __init__(self, hits: list[SearchHit]) -> None:
+        self._hits = hits
+        self.calls: list[dict[str, object]] = []
+
+    def search(
+        self,
+        query: str,
+        *,
+        mode: RetrievalMode = "hybrid",
+        system: str | None = None,
+        collections: Sequence[CollectionName] = ALL_COLLECTIONS,
+        top_k: int = 5,
+        rerank: bool = False,
+    ) -> list[SearchHit]:
+        self.calls.append(
+            {
+                "query": query,
+                "mode": mode,
+                "system": system,
+                "collections": list(collections),
+                "top_k": top_k,
+                "rerank": rerank,
+            }
+        )
+        return self._hits[:top_k]
+
+
+@pytest.mark.unit
+def test_query_metric_anomalies_ranks_by_robust_zscore_and_reports_onset() -> None:
+    baselines = {
+        BaselineKey("ob", "emailservice", "cpu"): ServiceBaseline(
+            system="ob",
+            service="emailservice",
+            metric_name="cpu",
+            mean=5.0,
+            std=1.0,
+            p50=5.0,
+            p95=6.5,
+            p99=8.0,
+            sample_count=500,
+            source_case_count=10,
+            source_case_ids=["train_1"],
+        ),
+        BaselineKey("ob", "checkoutservice", "latency-90"): ServiceBaseline(
+            system="ob",
+            service="checkoutservice",
+            metric_name="latency-90",
+            mean=0.05,
+            std=0.01,
+            p50=0.05,
+            p95=0.07,
+            p99=0.09,
+            sample_count=500,
+            source_case_count=10,
+            source_case_ids=["train_1"],
+        ),
+    }
+    metrics = [
+        LiveMetricRow("case_1", "ob", 1000, "emailservice", {"cpu": 5.2}),
+        LiveMetricRow("case_1", "ob", 1005, "emailservice", {"cpu": 35.0}),
+        LiveMetricRow("case_1", "ob", 1010, "emailservice", {"cpu": 55.0}),
+        LiveMetricRow("case_1", "ob", 1015, "checkoutservice", {"latency-90": 0.25}),
+    ]
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository(baselines=baselines, metrics=metrics))
+
+    result = toolkit.query_metric_anomalies("case_1", z_threshold=4.0, top_k=5)
+
+    assert result.case_id == "case_1"
+    assert result.system == "ob"
+    assert len(result.anomalies) == 2
+
+    top = result.anomalies[0]
+    assert top.service == "emailservice"
+    assert top.metric_name == "cpu"
+    assert top.peak_value == pytest.approx(55.0)
+    # robust_scale = max(std=1.0, p95-p50=1.5, 1e-3) = 1.5 -> (55 - 5) / 1.5 = 33.333...
+    assert top.peak_z_score == pytest.approx(50.0 / 1.5, abs=1e-3)
+    assert top.first_breach_ts == 1005
+    assert top.peak_ts == 1010
+    assert top.breach_count == 2
+
+    second = result.anomalies[1]
+    assert second.service == "checkoutservice"
+    assert second.first_breach_ts == 1015
+
+
+@pytest.mark.unit
+def test_query_trace_bottlenecks_reconstructs_parent_to_deepest_failing_leaf_chain() -> None:
+    traces = [
+        # Failing trace t1: frontend -> checkoutservice -> adservice (leaf gRPC code 14 UNAVAILABLE)
+        LiveTraceRow("case_2", "ob", 1_000_000, "t1", "s1", None, "frontend", "GET /", 180.0, 14),
+        LiveTraceRow(
+            "case_2", "ob", 1_000_005, "t1", "s2", "s1", "checkoutservice", "PlaceOrder", 160.0, 14
+        ),
+        LiveTraceRow("case_2", "ob", 1_000_010, "t1", "s3", "s2", "adservice", "GetAds", 145.0, 14),
+        # Healthy trace t2
+        LiveTraceRow("case_2", "ob", 1_000_100, "t2", "s4", None, "frontend", "GET /", 12.0, 0),
+        LiveTraceRow("case_2", "ob", 1_000_102, "t2", "s5", "s4", "adservice", "GetAds", 4.0, 0),
+    ]
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository(traces=traces))
+
+    result = toolkit.query_trace_bottlenecks("case_2", top_k=5)
+
+    assert result.total_spans_scanned == 5
+    assert result.total_error_spans == 3
+    assert len(result.error_chains) == 1
+
+    chain = result.error_chains[0]
+    assert chain.path == ["frontend", "checkoutservice", "adservice"]
+    assert chain.leaf_service == "adservice"
+    assert chain.leaf_operation == "GetAds"
+    assert chain.leaf_status_code == 14
+    assert chain.occurrences == 1
+
+    failing_services = {op.service for op in result.failing_operations}
+    assert failing_services == {"frontend", "checkoutservice", "adservice"}
+
+
+@pytest.mark.unit
+def test_search_incident_logs_clusters_templates_and_filters_errors() -> None:
+    logs = [
+        LiveLogRow("case_3", "ob", 100, "adservice", "INFO served request id=101"),
+        LiveLogRow("case_3", "ob", 101, "adservice", "ERROR NullPointerException for req=201"),
+        LiveLogRow("case_3", "ob", 102, "adservice", "ERROR NullPointerException for req=202"),
+        LiveLogRow("case_3", "ob", 103, "adservice", "ERROR NullPointerException for req=203"),
+        LiveLogRow("case_3", "ob", 104, "frontend", "ERROR rpc Unavailable calling adservice"),
+    ]
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository(logs=logs))
+
+    result = toolkit.search_incident_logs("case_3", service="adservice", errors_only=True, top_k=5)
+
+    assert result.total_matched_lines == 3
+    assert len(result.clusters) == 1
+    cluster = result.clusters[0]
+    assert cluster.service == "adservice"
+    assert cluster.count == 3
+    assert cluster.error_count == 3
+    assert cluster.error_rate == pytest.approx(1.0)
+    assert cluster.first_ts == 101
+    assert cluster.last_ts == 103
+    assert "NullPointerException" in cluster.template_text
+
+
+@pytest.mark.unit
+def test_search_knowledge_base_delegates_to_hybrid_retriever() -> None:
+    fake_hit = SearchHit(
+        collection="kb_documents",
+        item_id="runbook-resource-saturation",
+        title="CPU and Memory Saturation Runbook",
+        content="Check leaf service CPU before blaming upstream callers.",
+        score=0.032,
+        metadata={"doc_type": "runbook", "system": "all"},
+    )
+    retriever = _FakeRetriever([fake_hit])
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository(), retriever=retriever)
+
+    result = toolkit.search_knowledge_base(
+        "emailservice cpu spike", system="ob", mode="hybrid", top_k=3
+    )
+
+    assert len(result.hits) == 1
+    assert result.hits[0].item_id == "runbook-resource-saturation"
+    assert result.hits[0].collection == "kb_documents"
+    assert retriever.calls[0]["system"] == "ob"
+    assert retriever.calls[0]["mode"] == "hybrid"
+    assert retriever.calls[0]["top_k"] == 3
+
+
+@pytest.mark.unit
+def test_get_service_topology_returns_upstream_and_downstream_neighbors() -> None:
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository())
+
+    ob_topo = toolkit.get_service_topology("ob", service="cartservice")
+    assert ob_topo.system == "ob"
+    assert sorted(ob_topo.upstream_callers) == ["checkoutservice", "frontend"]
+    assert ob_topo.downstream_dependencies == ["redis"]
+
+    tt_topo = toolkit.get_service_topology("tt", service="ts-train-service")
+    assert tt_topo.system == "tt"
+    assert sorted(tt_topo.upstream_callers) == ["ts-basic-service", "ts-travel-service"]
+    assert tt_topo.downstream_dependencies == []
+
+    with pytest.raises(ValueError, match="Unsupported system"):
+        toolkit.get_service_topology("unknown_system")
+
+
+@pytest.mark.unit
+def test_query_trace_bottlenecks_preserves_downstream_leaf_when_filtered_by_upstream() -> None:
+    traces = [
+        LiveTraceRow("case_4", "ob", 1_000_000, "t1", "s1", None, "frontend", "GET /", 200.0, 4),
+        LiveTraceRow(
+            "case_4", "ob", 1_000_005, "t1", "s2", "s1", "checkoutservice", "PlaceOrder", 190.0, 4
+        ),
+        LiveTraceRow(
+            "case_4", "ob", 1_000_010, "t1", "s3", "s2", "paymentservice", "Charge", 180.0, 4
+        ),
+    ]
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository(traces=traces))
+
+    result = toolkit.query_trace_bottlenecks("case_4", service="checkoutservice", top_k=5)
+
+    assert len(result.error_chains) == 1
+    assert result.error_chains[0].path == ["frontend", "checkoutservice", "paymentservice"]
+    assert result.error_chains[0].leaf_service == "paymentservice"
+    assert [op.service for op in result.failing_operations] == ["checkoutservice"]
+
+
+@pytest.mark.unit
+def test_mcp_server_registers_all_five_read_only_tools_with_valid_schemas() -> None:
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository())
+    server = create_mcp_server(toolkit)
+
+    # `list_tools()` performs pure in-memory schema introspection with no I/O suspension.
+    coro = server.list_tools()
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        tools = stop.value
+    else:
+        coro.close()
+        raise AssertionError("Expected MCPServer.list_tools() to complete synchronously")
+
+    names = {tool.name for tool in tools}
+    assert names == {
+        "query_metric_anomalies",
+        "query_trace_bottlenecks",
+        "search_incident_logs",
+        "search_knowledge_base",
+        "get_service_topology",
+    }
+    for tool in tools:
+        assert tool.description
+        assert tool.input_schema.get("type") == "object"
+        assert tool.output_schema is not None

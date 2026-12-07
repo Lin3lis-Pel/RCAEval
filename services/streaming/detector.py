@@ -140,9 +140,7 @@ class AnomalyDetector:
                 continue
 
             streak_key = (event.case_id, event.service, metric_name)
-            # Floor dispersion with (p95 - p50) so zero-inflated metrics do not explode on tiny jitter.
-            robust_scale = max(baseline.std, baseline.p95 - baseline.p50, _MIN_ROBUST_STD)
-            z_score = (value - baseline.mean) / robust_scale
+            z_score = baseline.robust_z_score(value, min_std=_MIN_ROBUST_STD)
 
             if value > baseline.p99 and z_score >= self._z_threshold:
                 streak = self._metric_streaks.get(streak_key, 0) + 1

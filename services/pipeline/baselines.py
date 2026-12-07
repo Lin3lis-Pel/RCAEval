@@ -37,6 +37,11 @@ class ServiceBaseline:
     source_case_count: int
     source_case_ids: list[str]
 
+    def robust_z_score(self, value: float, *, min_std: float = 1e-3) -> float:
+        """Compute z-score with a `(p95 - p50)` dispersion floor for zero-inflated metrics."""
+        scale = max(self.std, self.p95 - self.p50, min_std)
+        return (value - self.mean) / scale
+
 
 def parse_metric_column(column: str) -> tuple[str, str] | None:
     """Split RCAEval `<service>_<metric>` columns into `(service, metric_name)`."""
@@ -170,7 +175,7 @@ def upsert_baselines(dsn: str, baselines: list[ServiceBaseline]) -> int:
     return len(rows)
 
 
-def load_baselines(dsn: str) -> dict[BaselineKey, ServiceBaseline]:
+def load_baselines(dsn: str, *, system: str | None = None) -> dict[BaselineKey, ServiceBaseline]:
     """Load 80%-split normal service baselines from PostgreSQL `service_baselines`."""
     baselines: dict[BaselineKey, ServiceBaseline] = {}
     with psycopg.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cur:
@@ -179,7 +184,9 @@ def load_baselines(dsn: str) -> dict[BaselineKey, ServiceBaseline]:
             SELECT system, service, metric_name, mean, std, p50, p95, p99,
                    sample_count, source_case_count, source_case_ids
             FROM service_baselines
-            """
+            WHERE (%s::text IS NULL OR system = %s)
+            """,
+            (system, system),
         )
         for row in cur.fetchall():
             baseline = ServiceBaseline(
