@@ -16,7 +16,7 @@ from drain3.template_miner_config import TemplateMinerConfig
 logging.getLogger("drain3").setLevel(logging.WARNING)
 
 _ERROR_PATTERN = re.compile(
-    r"\b(error|warn|warning|fatal|exception|traceback|timeout|deadlineexceeded|unavailable|"
+    r"\b(?:error|warn|warning|fatal|exception|traceback|timeout|deadlineexceeded|unavailable|"
     r"refused|failed|oomkilled|panic|segfault|500|502|503|504)\b",
     re.IGNORECASE,
 )
