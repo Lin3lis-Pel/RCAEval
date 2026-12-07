@@ -40,8 +40,8 @@ class Settings(BaseSettings):
     openrouter_api_key: SecretStr = SecretStr("")
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     model_fast: str = "xiaomi/mimo-v2.6-flash"
-    model_reasoning: str = "deepseek/deepseek-chat"
-    model_judge: str = "anthropic/claude-3.5-sonnet"
+    model_reasoning: str = "deepseek/deepseek-v4.1-flash-1017"
+    model_judge: str = "meta/muse-ember"
     embedding_model: str = "qwen/qwen3-embedding-8b"
     embedding_dimensions: int = Field(default=384, ge=64, le=4096)
     # Hard per-run budget cap prevents runaway agent loops from accumulating unexpected API spend.
