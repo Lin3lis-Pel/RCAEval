@@ -15,21 +15,24 @@ TOPIC_LOGS = "telemetry.logs"
 TOPIC_TRACES = "telemetry.traces"
 TOPIC_ALERTS = "incidents.alerts"
 
+DEFAULT_RETENTION_MS = 86_400_000  # 24 hours for local/dev replay windows
+
 
 @dataclass(frozen=True)
 class TopicSpec:
-    """Partition and replication configuration for a Kafka topic."""
+    """Partition, replication, and retention configuration for a Kafka topic."""
 
     name: str
     num_partitions: int = 3
     replication_factor: int = 1
+    retention_ms: int = DEFAULT_RETENTION_MS
 
 
 CORE_TOPICS: tuple[TopicSpec, ...] = (
     TopicSpec(name=TOPIC_METRICS),
     TopicSpec(name=TOPIC_LOGS),
     TopicSpec(name=TOPIC_TRACES),
-    TopicSpec(name=TOPIC_ALERTS),
+    TopicSpec(name=TOPIC_ALERTS, retention_ms=7 * DEFAULT_RETENTION_MS),
 )
 
 AdminFactory = Callable[[dict[str, Any]], Any]
@@ -47,7 +50,7 @@ def ensure_topics(
     topics: tuple[TopicSpec, ...] = CORE_TOPICS,
     admin_factory: AdminFactory | None = None,
 ) -> list[str]:
-    """Create missing Kafka topics idempotently and return the names created in this call."""
+    """Create missing Kafka topics idempotently with retention and partition configuration."""
     factory = admin_factory or AdminClient
     admin = factory({"bootstrap.servers": bootstrap_servers})
     new_topics = [
@@ -55,6 +58,7 @@ def ensure_topics(
             topic=spec.name,
             num_partitions=spec.num_partitions,
             replication_factor=spec.replication_factor,
+            config={"retention.ms": str(spec.retention_ms)},
         )
         for spec in topics
     ]

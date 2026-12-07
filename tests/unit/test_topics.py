@@ -27,12 +27,14 @@ class _FakeKafkaRuntimeError(Exception):
 class _FakeAdminClient:
     def __init__(self, existing: set[str]) -> None:
         self.existing = existing
-        self.requested: list[tuple[str, int, int]] = []
+        self.requested: list[tuple[str, int, int, dict[str, str]]] = []
 
     def create_topics(self, new_topics: list[Any]) -> dict[str, Future[None]]:
         futures: dict[str, Future[None]] = {}
         for spec in new_topics:
-            self.requested.append((spec.topic, spec.num_partitions, spec.replication_factor))
+            self.requested.append(
+                (spec.topic, spec.num_partitions, spec.replication_factor, dict(spec.config or {}))
+            )
             fut: Future[None] = Future()
             if spec.topic in self.existing:
                 # 36 == KafkaError.TOPIC_ALREADY_EXISTS in librdkafka
@@ -58,4 +60,6 @@ def test_ensure_topics_creates_all_four_core_topics_and_is_idempotent() -> None:
         "telemetry.traces",
         "incidents.alerts",
     }
-    assert all(parts == 3 and rf == 1 for _, parts, rf in admin.requested)
+    assert all(
+        parts == 3 and rf == 1 and "retention.ms" in cfg for _, parts, rf, cfg in admin.requested
+    )

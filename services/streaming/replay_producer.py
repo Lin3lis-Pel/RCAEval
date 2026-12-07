@@ -15,7 +15,7 @@ import structlog
 from confluent_kafka import Producer
 
 from packages.common.schemas import LogEvent, MetricEvent, SplitManifest, TraceSpanEvent
-from packages.rag.log_miner import _ERROR_PATTERN
+from packages.rag.log_miner import ERROR_LOG_PATTERN
 from services.pipeline.baselines import parse_metric_column
 from services.streaming.topics import TOPIC_LOGS, TOPIC_METRICS, TOPIC_TRACES
 
@@ -26,8 +26,22 @@ DEFAULT_POST_WINDOW_SEC = 300
 DEFAULT_MAX_NORMAL_LOGS = 800
 DEFAULT_MAX_NORMAL_TRACES = 1500
 _SLOW_SPAN_US_THRESHOLD = 200_000.0  # 200 ms
+_MAX_INTER_EVENT_SLEEP_SEC = 2.0
 
 EventPublisher = Callable[[str, str, dict[str, Any]], None]
+
+
+@dataclass(frozen=True)
+class ReplayWindowConfig:
+    """Parameters governing focused vs full-raw telemetry loading for one case."""
+
+    case_id: str
+    system: str
+    window_start: int | None = None
+    window_end: int | None = None
+    full_raw: bool = False
+    max_normal_logs: int = DEFAULT_MAX_NORMAL_LOGS
+    max_normal_traces: int = DEFAULT_MAX_NORMAL_TRACES
 
 
 @dataclass(frozen=True)
@@ -60,20 +74,16 @@ def _is_finite_number(val: Any) -> bool:
         return False
 
 
-def _load_metric_envelopes(
-    *,
-    case_id: str,
-    system: str,
-    metrics_path: Path,
-    window_start: int | None,
-    window_end: int | None,
-) -> list[ReplayEnvelope]:
-    df = pd.read_parquet(metrics_path)
-    if window_start is not None:
-        df = df[df["time"] >= window_start]
-    if window_end is not None:
-        df = df[df["time"] <= window_end]
+def _stride_downsample(df: pd.DataFrame, max_rows: int) -> pd.DataFrame:
+    """Uniformly subsample benign events so pre- and post-fault cadence stays representative."""
+    if len(df) <= max_rows:
+        return df
+    step = max(1, len(df) // max_rows)
+    return df.iloc[::step].head(max_rows)
 
+
+def _load_metric_envelopes(case_id: str, system: str, metrics_path: Path) -> list[ReplayEnvelope]:
+    df = pd.read_parquet(metrics_path)
     service_cols: dict[str, list[tuple[str, str]]] = {}
     for col in df.columns:
         parsed = parse_metric_column(str(col))
@@ -111,93 +121,70 @@ def _load_metric_envelopes(
     return envelopes
 
 
-def _load_log_envelopes(
-    *,
-    case_id: str,
-    system: str,
-    logs_path: Path,
-    window_start: int | None,
-    window_end: int | None,
-    full_raw: bool,
-    max_normal_logs: int,
-) -> list[ReplayEnvelope]:
+def _load_log_envelopes(cfg: ReplayWindowConfig, logs_path: Path) -> list[ReplayEnvelope]:
     if not logs_path.exists():
         return []
     df = pd.read_parquet(logs_path)
-    if window_start is not None:
-        df = df[df["timestamp"] >= window_start]
-    if window_end is not None:
-        df = df[df["timestamp"] <= window_end]
+    if cfg.window_start is not None:
+        df = df[df["timestamp"] >= cfg.window_start]
+    if cfg.window_end is not None:
+        df = df[df["timestamp"] <= cfg.window_end]
     if df.empty:
         return []
 
-    if not full_raw:
+    if not cfg.full_raw:
         messages = df["message"].fillna("").astype(str)
-        is_error = messages.str.contains(_ERROR_PATTERN, na=False)
-        error_df = df[is_error]
-        normal_df = df[~is_error]
-        if len(normal_df) > max_normal_logs:
-            # Uniform stride sampling keeps pre- and post-fault normal cadence representative.
-            step = max(1, len(normal_df) // max_normal_logs)
-            normal_df = normal_df.iloc[::step].head(max_normal_logs)
-        df = pd.concat([error_df, normal_df], ignore_index=True)
+        is_error = messages.str.contains(ERROR_LOG_PATTERN, na=False)
+        df = pd.concat(
+            [df[is_error], _stride_downsample(df[~is_error], cfg.max_normal_logs)],
+            ignore_index=True,
+        )
 
     envelopes: list[ReplayEnvelope] = []
     rows: list[dict[Any, Any]] = df.to_dict(orient="records")
     for row in rows:
         ts = int(row["timestamp"])
         container = str(row["container_name"])
-        message = str(row.get("message") or "")
         event = LogEvent(
-            case_id=case_id,
-            system=system,
+            case_id=cfg.case_id,
+            system=cfg.system,
             timestamp=ts,
             container_name=container,
-            message=message,
+            message=str(row.get("message") or ""),
         )
         envelopes.append(
             ReplayEnvelope(
                 event_time_sec=float(ts),
                 topic=TOPIC_LOGS,
-                key=f"{case_id}:{container}",
+                key=f"{cfg.case_id}:{container}",
                 payload=event.model_dump(mode="json"),
             )
         )
     return envelopes
 
 
-def _load_trace_envelopes(
-    *,
-    case_id: str,
-    system: str,
-    traces_path: Path,
-    window_start: int | None,
-    window_end: int | None,
-    full_raw: bool,
-    max_normal_traces: int,
-) -> list[ReplayEnvelope]:
+def _load_trace_envelopes(cfg: ReplayWindowConfig, traces_path: Path) -> list[ReplayEnvelope]:
     if not traces_path.exists():
         return []
     df = pd.read_parquet(traces_path)
-    if window_start is not None:
-        df = df[df["startTimeMillis"] >= window_start * 1000]
-    if window_end is not None:
-        df = df[df["startTimeMillis"] <= window_end * 1000]
+    if cfg.window_start is not None:
+        df = df[df["startTimeMillis"] >= cfg.window_start * 1000]
+    if cfg.window_end is not None:
+        df = df[df["startTimeMillis"] <= cfg.window_end * 1000]
     if df.empty:
         return []
 
-    if not full_raw:
+    if not cfg.full_raw:
         status_col = df["statusCode"]
-        is_error = status_col.notna() & (~status_col.isin([0, 200]))
+        is_error = status_col.notna() & ((status_col.between(1, 16)) | (status_col >= 500))
         is_slow = (
             pd.to_numeric(df["duration"], errors="coerce").fillna(0) >= _SLOW_SPAN_US_THRESHOLD
         )
-        important_df = df[is_error | is_slow]
-        normal_df = df[~(is_error | is_slow)]
-        if len(normal_df) > max_normal_traces:
-            step = max(1, len(normal_df) // max_normal_traces)
-            normal_df = normal_df.iloc[::step].head(max_normal_traces)
-        df = pd.concat([important_df, normal_df], ignore_index=True)
+        important = is_error | is_slow
+        df = pd.concat(
+            [df[important], _stride_downsample(df[~important], cfg.max_normal_traces)],
+            ignore_index=True,
+        )
 
     envelopes: list[ReplayEnvelope] = []
     rows: list[dict[Any, Any]] = df.to_dict(orient="records")
@@ -215,8 +202,8 @@ def _load_trace_envelopes(
         trace_id = str(row["traceID"])
 
         event = TraceSpanEvent(
-            case_id=case_id,
-            system=system,
+            case_id=cfg.case_id,
+            system=cfg.system,
             timestamp=start_ms,
             trace_id=trace_id,
             span_id=str(row["spanID"]),
@@ -231,7 +218,7 @@ def _load_trace_envelopes(
             ReplayEnvelope(
                 event_time_sec=start_ms / 1000.0,
                 topic=TOPIC_TRACES,
-                key=f"{case_id}:{trace_id}",
+                key=f"{cfg.case_id}:{trace_id}",
                 payload=event.model_dump(mode="json"),
             )
         )
@@ -255,47 +242,26 @@ def build_replay_events(
     if not case_dir.exists():
         raise FileNotFoundError(f"Case directory not found: {case_dir}")
 
-    # Keep all metrics in focused mode (only ~1,441 rows) while focusing high-volume logs/traces
-    # around `inject_time` so interactive local Kafka replays finish in seconds without dropping faults.
     win_start = (
         (inject_time - pre_window_sec) if (inject_time is not None and not full_raw) else None
     )
     win_end = (
         (inject_time + post_window_sec) if (inject_time is not None and not full_raw) else None
     )
+    cfg = ReplayWindowConfig(
+        case_id=case_id,
+        system=system,
+        window_start=win_start,
+        window_end=win_end,
+        full_raw=full_raw,
+        max_normal_logs=max_normal_logs,
+        max_normal_traces=max_normal_traces,
+    )
 
     envelopes: list[ReplayEnvelope] = []
-    envelopes.extend(
-        _load_metric_envelopes(
-            case_id=case_id,
-            system=system,
-            metrics_path=case_dir / "metrics.parquet",
-            window_start=None,
-            window_end=None,
-        )
-    )
-    envelopes.extend(
-        _load_log_envelopes(
-            case_id=case_id,
-            system=system,
-            logs_path=case_dir / "logs.parquet",
-            window_start=win_start,
-            window_end=win_end,
-            full_raw=full_raw,
-            max_normal_logs=max_normal_logs,
-        )
-    )
-    envelopes.extend(
-        _load_trace_envelopes(
-            case_id=case_id,
-            system=system,
-            traces_path=case_dir / "traces.parquet",
-            window_start=win_start,
-            window_end=win_end,
-            full_raw=full_raw,
-            max_normal_traces=max_normal_traces,
-        )
-    )
+    envelopes.extend(_load_metric_envelopes(case_id, system, case_dir / "metrics.parquet"))
+    envelopes.extend(_load_log_envelopes(cfg, case_dir / "logs.parquet"))
+    envelopes.extend(_load_trace_envelopes(cfg, case_dir / "traces.parquet"))
     envelopes.sort(key=lambda e: (e.event_time_sec, e.topic, e.key))
     return envelopes
 
@@ -330,19 +296,15 @@ def replay_case(
     inject_time: int | None = None,
     speed: float = 20.0,
     full_raw: bool = False,
-    allow_train: bool = False,
     publisher: EventPublisher,
     flush: Callable[[], None] | None = None,
 ) -> ReplaySummary:
     """Replay a held-out 20% incident's telemetry chronologically via `publisher`.
 
-    Refuses cases outside `manifest.test_cases` by default so live replay demos and
-    streaming benchmarks strictly exercise unseen incidents.
+    Strictly enforces that `case_id` belongs to `manifest.test_cases` per zero-leakage rules.
     """
-    if not allow_train and case_id not in set(manifest.test_cases):
-        raise ValueError(
-            f"Case '{case_id}' is not in held-out test_cases (pass allow_train=True to override)"
-        )
+    if case_id not in set(manifest.test_cases):
+        raise ValueError(f"Case '{case_id}' is not in held-out test_cases")
 
     envelopes = build_replay_events(
         case_id=case_id,
@@ -360,8 +322,7 @@ def replay_case(
         if speed > 0 and prev_event_time is not None:
             delta = env.event_time_sec - prev_event_time
             if delta > 0:
-                # Cap individual inter-event sleeps so sparse gaps never stall interactive demos.
-                time.sleep(min(delta / speed, 0.25))
+                time.sleep(min(delta / speed, _MAX_INTER_EVENT_SLEEP_SEC))
         publisher(env.topic, env.key, env.payload)
         counts[env.topic] += 1
         prev_event_time = env.event_time_sec

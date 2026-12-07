@@ -11,9 +11,10 @@ from prometheus_client import start_http_server
 
 from packages.common.config import get_settings
 from packages.common.logging import configure_logging
+from services.pipeline.baselines import load_baselines
 from services.pipeline.splitter import load_manifest
 from services.streaming.consumer import StreamingIngestor
-from services.streaming.detector import AnomalyDetector, load_baselines
+from services.streaming.detector import AnomalyDetector
 from services.streaming.replay_producer import make_kafka_publisher, replay_case
 from services.streaming.topics import ensure_topics
 
@@ -37,7 +38,6 @@ def main(argv: list[str] | None = None) -> int:
     replay_parser.add_argument("--data-dir", type=Path, default=settings.data_dir)
     replay_parser.add_argument("--speed", type=float, default=20.0)
     replay_parser.add_argument("--full-raw", action="store_true")
-    replay_parser.add_argument("--allow-train", action="store_true")
 
     consume_parser = subparsers.add_parser(
         "consume", help="Run the live Kafka anomaly detector and Postgres telemetry ingestor."
@@ -69,7 +69,6 @@ def main(argv: list[str] | None = None) -> int:
             inject_time=int(row["inject_time"]),
             speed=args.speed,
             full_raw=args.full_raw,
-            allow_train=args.allow_train,
             publisher=publisher,
             flush=flush,
         )
