@@ -66,10 +66,6 @@ def is_error_log(message: str) -> bool:
     return bool(ERROR_LOG_PATTERN.search(message))
 
 
-_build_miner = build_drain3_miner
-_is_error_message = is_error_log
-
-
 def mine_log_templates(
     logs_df: pd.DataFrame,
     *,
@@ -95,7 +91,7 @@ def mine_log_templates(
         if max_rows_per_service is not None:
             messages = messages.iloc[:max_rows_per_service]
 
-        miner = _build_miner()
+        miner = build_drain3_miner()
         cluster_counts: dict[int, int] = {}
         cluster_errors: dict[int, int] = {}
 
@@ -106,7 +102,7 @@ def mine_log_templates(
             result = miner.add_log_message(text)
             cluster_id = int(result["cluster_id"])
             cluster_counts[cluster_id] = cluster_counts.get(cluster_id, 0) + 1
-            if _is_error_message(text):
+            if is_error_log(text):
                 cluster_errors[cluster_id] = cluster_errors.get(cluster_id, 0) + 1
 
         # Re-read finalized cluster templates after all messages have updated wildcards.

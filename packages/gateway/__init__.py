@@ -10,6 +10,7 @@ from packages.gateway.client import (
     ModelTier,
     OpenRouterGateway,
     fit_embedding_dimensions,
+    is_configured_api_key,
     redact_sensitive_text,
     sanitize_embedding_text,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "ModelTier",
     "OpenRouterGateway",
     "fit_embedding_dimensions",
+    "is_configured_api_key",
     "redact_sensitive_text",
     "sanitize_embedding_text",
 ]

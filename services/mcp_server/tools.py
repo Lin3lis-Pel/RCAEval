@@ -17,7 +17,12 @@ from typing import Any, Protocol
 import psycopg
 from pydantic import BaseModel, Field
 
-from packages.rag.log_miner import build_drain3_miner, is_error_log, stable_template_id
+from packages.rag.log_miner import (
+    ERROR_LOG_PATTERN,
+    build_drain3_miner,
+    is_error_log,
+    stable_template_id,
+)
 from packages.rag.retriever import (
     ALL_COLLECTIONS,
     CollectionName,
@@ -105,6 +110,7 @@ class TelemetryRepository(Protocol):
         *,
         service: str | None = None,
         query: str | None = None,
+        errors_only: bool = False,
         start_ts: int | None = None,
         end_ts: int | None = None,
         limit: int = 2000,
@@ -442,56 +448,46 @@ class PostgresTelemetryRepository:
         *,
         service: str | None = None,
         query: str | None = None,
+        errors_only: bool = False,
         start_ts: int | None = None,
         end_ts: int | None = None,
         limit: int = 2000,
     ) -> list[LiveLogRow]:
         capped_limit = max(1, min(limit, _MAX_LOG_ROWS))
-        tsquery = build_lexical_tsquery(query) if query and query.strip() else ""
-        if tsquery:
-            sql = """
-                SELECT case_id, system, ts, container_name, message
-                FROM live_logs
-                WHERE case_id = %s
-                  AND (%s::text IS NULL OR container_name = %s)
-                  AND (%s::bigint IS NULL OR ts >= %s)
-                  AND (%s::bigint IS NULL OR ts <= %s)
-                  AND message_tsv @@ to_tsquery('english', %s)
-                ORDER BY ts ASC
-                LIMIT %s
-            """
-            params: tuple[Any, ...] = (
-                case_id,
-                service,
-                service,
-                start_ts,
-                start_ts,
-                end_ts,
-                end_ts,
-                tsquery,
-                capped_limit,
-            )
-        else:
-            sql = """
-                SELECT case_id, system, ts, container_name, message
-                FROM live_logs
-                WHERE case_id = %s
-                  AND (%s::text IS NULL OR container_name = %s)
-                  AND (%s::bigint IS NULL OR ts >= %s)
-                  AND (%s::bigint IS NULL OR ts <= %s)
-                ORDER BY ts ASC
-                LIMIT %s
-            """
-            params = (
-                case_id,
-                service,
-                service,
-                start_ts,
-                start_ts,
-                end_ts,
-                end_ts,
-                capped_limit,
-            )
+        tsquery = build_lexical_tsquery(query) if query and query.strip() else None
+        # Push error filtering into SQL before LIMIT so pre-fault INFO volume cannot truncate errors.
+        # Convert Python non-capturing `(?:...)` and `\b` anchors into PostgreSQL POSIX regex.
+        error_regex = (
+            ERROR_LOG_PATTERN.pattern.replace("(?:", "(").replace(r"\b", r"\y")
+            if errors_only
+            else None
+        )
+        sql = """
+            SELECT case_id, system, ts, container_name, message
+            FROM live_logs
+            WHERE case_id = %s
+              AND (%s::text IS NULL OR container_name = %s)
+              AND (%s::bigint IS NULL OR ts >= %s)
+              AND (%s::bigint IS NULL OR ts <= %s)
+              AND (%s::text IS NULL OR message_tsv @@ to_tsquery('english', %s))
+              AND (%s::text IS NULL OR message ~* %s)
+            ORDER BY ts ASC
+            LIMIT %s
+        """
+        params: tuple[Any, ...] = (
+            case_id,
+            service,
+            service,
+            start_ts,
+            start_ts,
+            end_ts,
+            end_ts,
+            tsquery,
+            tsquery,
+            error_regex,
+            error_regex,
+            capped_limit,
+        )
 
         with psycopg.connect(self._dsn, connect_timeout=5) as conn, conn.cursor() as cur:
             cur.execute(sql, params)
@@ -520,6 +516,22 @@ class _MetricAccumulator:
     baseline_p99: float
 
 
+@dataclass
+class _ErrorChainAccumulator:
+    occurrences: int
+    max_duration_ms: float
+    sample_trace_id: str
+
+
+@dataclass
+class _LogClusterAccumulator:
+    count: int
+    error_count: int
+    first_ts: int
+    last_ts: int
+    sample_message: str
+
+
 def _build_trace_error_chains(
     spans: list[LiveTraceRow], *, service_filter: str | None, top_k: int
 ) -> list[TraceErrorChain]:
@@ -528,8 +540,7 @@ def _build_trace_error_chains(
     for span in spans:
         by_trace[span.trace_id].append(span)
 
-    # Key: (path_tuple, leaf_service, leaf_operation, leaf_status_code)
-    aggregated: dict[tuple[tuple[str, ...], str, str, int], tuple[int, float, str]] = {}
+    aggregated: dict[tuple[tuple[str, ...], str, str, int], _ErrorChainAccumulator] = {}
 
     for trace_id, trace_spans in by_trace.items():
         spans_by_id = {s.span_id: s for s in trace_spans}
@@ -562,11 +573,12 @@ def _build_trace_error_chains(
                 continue
 
             key = (tuple(path), span.service_name, span.operation_name, int(span.status_code or 0))
-            if key not in aggregated:
-                aggregated[key] = (1, span.duration_ms, trace_id)
+            acc = aggregated.get(key)
+            if acc is None:
+                aggregated[key] = _ErrorChainAccumulator(1, span.duration_ms, trace_id)
             else:
-                count, max_dur, sample_tid = aggregated[key]
-                aggregated[key] = (count + 1, max(max_dur, span.duration_ms), sample_tid)
+                acc.occurrences += 1
+                acc.max_duration_ms = max(acc.max_duration_ms, span.duration_ms)
 
     chains = [
         TraceErrorChain(
@@ -574,15 +586,11 @@ def _build_trace_error_chains(
             leaf_service=leaf_service,
             leaf_operation=leaf_op,
             leaf_status_code=status_code,
-            occurrences=count,
-            max_leaf_duration_ms=round(max_dur, 3),
-            sample_trace_id=sample_tid,
+            occurrences=acc.occurrences,
+            max_leaf_duration_ms=round(acc.max_duration_ms, 3),
+            sample_trace_id=acc.sample_trace_id,
         )
-        for (path_tuple, leaf_service, leaf_op, status_code), (
-            count,
-            max_dur,
-            sample_tid,
-        ) in aggregated.items()
+        for (path_tuple, leaf_service, leaf_op, status_code), acc in aggregated.items()
     ]
     chains.sort(key=lambda c: (-c.occurrences, -len(c.path), -c.max_leaf_duration_ms))
     return chains[:top_k]
@@ -770,7 +778,12 @@ class DiagnosticToolkit:
     ) -> IncidentLogsResult:
         """Search live container logs and collapse matching lines into Drain3 error clusters."""
         rows = self._repository.fetch_live_logs(
-            case_id, service=service, query=query, start_ts=start_ts, end_ts=end_ts
+            case_id,
+            service=service,
+            query=query,
+            errors_only=errors_only,
+            start_ts=start_ts,
+            end_ts=end_ts,
         )
         if errors_only:
             rows = [r for r in rows if is_error_log(r.message)]
@@ -786,7 +799,7 @@ class DiagnosticToolkit:
             system = svc_rows[0].system
             miner = build_drain3_miner()
             # Track stats per Drain3 cluster ID, then fold identical finalized templates together.
-            cluster_stats: dict[int, tuple[int, int, int, int, str]] = {}
+            cluster_stats: dict[int, _LogClusterAccumulator] = {}
             for row in svc_rows:
                 text = row.message.strip()
                 if not text:
@@ -794,49 +807,54 @@ class DiagnosticToolkit:
                 res = miner.add_log_message(text)
                 cid = int(res["cluster_id"])
                 err_inc = 1 if is_error_log(text) else 0
-                if cid not in cluster_stats:
-                    cluster_stats[cid] = (1, err_inc, row.ts, row.ts, text[:300])
-                else:
-                    cnt, errs, first_ts, last_ts, sample = cluster_stats[cid]
-                    cluster_stats[cid] = (
-                        cnt + 1,
-                        errs + err_inc,
-                        min(first_ts, row.ts),
-                        max(last_ts, row.ts),
-                        sample,
+                existing = cluster_stats.get(cid)
+                if existing is None:
+                    cluster_stats[cid] = _LogClusterAccumulator(
+                        count=1,
+                        error_count=err_inc,
+                        first_ts=row.ts,
+                        last_ts=row.ts,
+                        sample_message=text[:300],
                     )
+                else:
+                    existing.count += 1
+                    existing.error_count += err_inc
+                    existing.first_ts = min(existing.first_ts, row.ts)
+                    existing.last_ts = max(existing.last_ts, row.ts)
 
-            by_tpl: dict[str, tuple[int, int, int, int, str]] = {}
+            by_tpl: dict[str, _LogClusterAccumulator] = {}
             for drain_cluster in miner.drain.clusters:
                 stats = cluster_stats.get(drain_cluster.cluster_id)
                 if stats is None:
                     continue
                 tpl_text = str(drain_cluster.get_template())
-                cnt, errs, first_ts, last_ts, sample = stats
-                if tpl_text not in by_tpl:
-                    by_tpl[tpl_text] = (cnt, errs, first_ts, last_ts, sample)
-                else:
-                    p_cnt, p_errs, p_first, p_last, p_sample = by_tpl[tpl_text]
-                    by_tpl[tpl_text] = (
-                        p_cnt + cnt,
-                        p_errs + errs,
-                        min(p_first, first_ts),
-                        max(p_last, last_ts),
-                        p_sample,
+                merged = by_tpl.get(tpl_text)
+                if merged is None:
+                    by_tpl[tpl_text] = _LogClusterAccumulator(
+                        count=stats.count,
+                        error_count=stats.error_count,
+                        first_ts=stats.first_ts,
+                        last_ts=stats.last_ts,
+                        sample_message=stats.sample_message,
                     )
+                else:
+                    merged.count += stats.count
+                    merged.error_count += stats.error_count
+                    merged.first_ts = min(merged.first_ts, stats.first_ts)
+                    merged.last_ts = max(merged.last_ts, stats.last_ts)
 
-            for tpl_text, (cnt, errs, first_ts, last_ts, sample) in by_tpl.items():
+            for tpl_text, acc in by_tpl.items():
                 clusters.append(
                     IncidentLogCluster(
                         service=svc,
                         template_id=stable_template_id(system, svc, tpl_text),
                         template_text=tpl_text,
-                        count=cnt,
-                        error_count=errs,
-                        error_rate=round(errs / cnt, 4) if cnt else 0.0,
-                        first_ts=first_ts,
-                        last_ts=last_ts,
-                        sample_message=sample,
+                        count=acc.count,
+                        error_count=acc.error_count,
+                        error_rate=round(acc.error_count / acc.count, 4) if acc.count else 0.0,
+                        first_ts=acc.first_ts,
+                        last_ts=acc.last_ts,
+                        sample_message=acc.sample_message,
                     )
                 )
 

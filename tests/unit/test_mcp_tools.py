@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import pytest
 
+from packages.rag.log_miner import is_error_log
 from packages.rag.retriever import ALL_COLLECTIONS, CollectionName, RetrievalMode, SearchHit
 from services.mcp_server.server import create_mcp_server
 from services.mcp_server.tools import (
@@ -76,6 +77,7 @@ class _FakeTelemetryRepository:
         *,
         service: str | None = None,
         query: str | None = None,
+        errors_only: bool = False,
         start_ts: int | None = None,
         end_ts: int | None = None,
         limit: int = 2000,
@@ -88,6 +90,7 @@ class _FakeTelemetryRepository:
             and (service is None or r.container_name == service)
             and (start_ts is None or r.ts >= start_ts)
             and (end_ts is None or r.ts <= end_ts)
+            and (not errors_only or is_error_log(r.message))
             and (not terms or any(term in r.message.lower() for term in terms))
         ]
         return rows[:limit]
@@ -96,7 +99,6 @@ class _FakeTelemetryRepository:
 class _FakeRetriever:
     def __init__(self, hits: list[SearchHit]) -> None:
         self._hits = hits
-        self.calls: list[dict[str, object]] = []
 
     def search(
         self,
@@ -108,17 +110,14 @@ class _FakeRetriever:
         top_k: int = 5,
         rerank: bool = False,
     ) -> list[SearchHit]:
-        self.calls.append(
-            {
-                "query": query,
-                "mode": mode,
-                "system": system,
-                "collections": list(collections),
-                "top_k": top_k,
-                "rerank": rerank,
-            }
-        )
-        return self._hits[:top_k]
+        _ = (query, mode, rerank)
+        filtered = [
+            hit
+            for hit in self._hits
+            if hit.collection in collections
+            and (system is None or hit.metadata.get("system") in (None, "all", system))
+        ]
+        return filtered[:top_k]
 
 
 @pytest.mark.unit
@@ -238,8 +237,8 @@ def test_search_incident_logs_clusters_templates_and_filters_errors() -> None:
 
 
 @pytest.mark.unit
-def test_search_knowledge_base_delegates_to_hybrid_retriever() -> None:
-    fake_hit = SearchHit(
+def test_search_knowledge_base_filters_by_system_and_returns_ranked_hits() -> None:
+    ob_hit = SearchHit(
         collection="kb_documents",
         item_id="runbook-resource-saturation",
         title="CPU and Memory Saturation Runbook",
@@ -247,8 +246,18 @@ def test_search_knowledge_base_delegates_to_hybrid_retriever() -> None:
         score=0.032,
         metadata={"doc_type": "runbook", "system": "all"},
     )
-    retriever = _FakeRetriever([fake_hit])
-    toolkit = DiagnosticToolkit(_FakeTelemetryRepository(), retriever=retriever)
+    tt_only_hit = SearchHit(
+        collection="historical_postmortems",
+        item_id="re2tt_case_1",
+        title="ts-route-service (cpu)",
+        content="Train Ticket route service saturation.",
+        score=0.045,
+        metadata={"system": "tt"},
+    )
+    toolkit = DiagnosticToolkit(
+        _FakeTelemetryRepository(),
+        retriever=_FakeRetriever([tt_only_hit, ob_hit]),
+    )
 
     result = toolkit.search_knowledge_base(
         "emailservice cpu spike", system="ob", mode="hybrid", top_k=3
@@ -257,9 +266,28 @@ def test_search_knowledge_base_delegates_to_hybrid_retriever() -> None:
     assert len(result.hits) == 1
     assert result.hits[0].item_id == "runbook-resource-saturation"
     assert result.hits[0].collection == "kb_documents"
-    assert retriever.calls[0]["system"] == "ob"
-    assert retriever.calls[0]["mode"] == "hybrid"
-    assert retriever.calls[0]["top_k"] == 3
+
+
+@pytest.mark.unit
+def test_search_incident_logs_errors_only_not_truncated_by_prefault_info_volume() -> None:
+    # 2,500 pre-fault INFO lines exceed the default 2,000-row fetch cap; errors_only pushdown
+    # must still surface post-fault errors rather than truncating them before filtering.
+    logs = [
+        LiveLogRow("case_vol", "ob", i, "adservice", f"INFO heartbeat tick={i + 10_000}")
+        for i in range(2500)
+    ]
+    logs.append(
+        LiveLogRow("case_vol", "ob", 3000, "adservice", "ERROR OutOfMemoryError heap exhausted")
+    )
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository(logs=logs))
+
+    result = toolkit.search_incident_logs(
+        "case_vol", service="adservice", errors_only=True, top_k=5
+    )
+
+    assert result.total_matched_lines == 1
+    assert len(result.clusters) == 1
+    assert "OutOfMemoryError" in result.clusters[0].template_text
 
 
 @pytest.mark.unit

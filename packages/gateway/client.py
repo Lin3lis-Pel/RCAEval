@@ -30,6 +30,13 @@ _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _PLACEHOLDER_PREFIXES = ("replace_with_", "paste_your_")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
+
+def is_configured_api_key(api_key: str) -> bool:
+    """Return True when `api_key` is non-empty and not an example `.env` placeholder."""
+    cleaned = api_key.strip()
+    return bool(cleaned) and not cleaned.startswith(_PLACEHOLDER_PREFIXES)
+
+
 _PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{12,}\b"), "Bearer [REDACTED_TOKEN]"),
@@ -151,7 +158,7 @@ class OpenRouterGateway:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         cleaned_key = config.api_key.strip()
-        if not cleaned_key or cleaned_key.startswith(_PLACEHOLDER_PREFIXES):
+        if not is_configured_api_key(cleaned_key):
             raise ValueError("OPENROUTER_API_KEY must be set to a valid key in .env")
         if config.max_cost_usd <= 0:
             raise ValueError("max_cost_usd must be positive")
@@ -382,35 +389,23 @@ class OpenRouterGateway:
         model: str,
         dimensions: int,
     ) -> httpx.Response:
-        """Retry transient 429/5xx responses and strip `dimensions` if a route rejects it.
+        """Send an embeddings batch, retrying once without `dimensions` if a route returns 400.
 
         Some OpenRouter upstream providers for Qwen3 Embedding reject the optional `dimensions`
         hint with HTTP 400; retrying without `dimensions` and applying local Matryoshka
-        truncation + L2 normalization keeps behavior consistent across all provider routes.
+        truncation + L2 normalization keeps behavior consistent even when `max_retries=0`.
         """
-        include_dimensions = True
-        for attempt in range(self._max_retries + 1):
-            payload: dict[str, Any] = {"model": model, "input": batch}
-            if include_dimensions:
-                payload["dimensions"] = dimensions
-
-            response = client.post("/embeddings", json=payload)
-            if response.status_code == 400 and include_dimensions:
-                include_dimensions = False
-                continue
-
-            if response.status_code not in _RETRYABLE_STATUS_CODES or attempt == self._max_retries:
-                if response.is_error:
-                    raise httpx.HTTPStatusError(
-                        f"OpenRouter embeddings failed ({response.status_code}): {response.text[:300]}",
-                        request=response.request,
-                        response=response,
-                    )
-                return response
-
-            self._sleep_for_retry(response, attempt)
-
-        raise RuntimeError("Unreachable embedding retry termination")
+        payload_with_dims: dict[str, Any] = {
+            "model": model,
+            "input": batch,
+            "dimensions": dimensions,
+        }
+        try:
+            return self._post_with_retry(client, "/embeddings", payload_with_dims)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 400:
+                raise
+            return self._post_with_retry(client, "/embeddings", {"model": model, "input": batch})
 
     def _post_with_retry(
         self, client: httpx.Client, path: str, payload: dict[str, Any]

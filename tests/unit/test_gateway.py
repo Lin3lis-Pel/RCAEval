@@ -7,7 +7,14 @@ import json
 import httpx
 import pytest
 
-from packages.gateway.client import BudgetExceededError, GatewayConfig, ModelTier, OpenRouterGateway
+from packages.gateway.client import (
+    GATEWAY_COST_USD_TOTAL,
+    GATEWAY_REQUESTS_TOTAL,
+    BudgetExceededError,
+    GatewayConfig,
+    ModelTier,
+    OpenRouterGateway,
+)
 
 
 def _make_config(max_cost_usd: float = 0.25) -> GatewayConfig:
@@ -150,9 +157,20 @@ def test_gateway_embed_redacts_pii_shares_budget_and_handles_400_dimensions_fall
 
     gateway = OpenRouterGateway(
         _make_config(max_cost_usd=0.025),
+        max_retries=0,
         backoff_seconds=0.0,
         transport=httpx.MockTransport(handler),
     )
+
+    before_reqs = GATEWAY_REQUESTS_TOTAL.labels(
+        endpoint="embeddings",
+        tier="embedding",
+        model="qwen/qwen3-embedding-8b",
+        status="ok",
+    )._value.get()
+    before_cost = GATEWAY_COST_USD_TOTAL.labels(
+        endpoint="embeddings", tier="embedding"
+    )._value.get()
 
     emb = gateway.embed(
         ["ERROR user@example.com from 10.0.0.5\x00key sk-or-v1-abc123456"],
@@ -171,6 +189,18 @@ def test_gateway_embed_redacts_pii_shares_budget_and_handles_400_dimensions_fall
     assert len(emb.vectors[0]) == 384
     assert sum(x * x for x in emb.vectors[0]) == pytest.approx(1.0)
     assert gateway.total_cost_usd == pytest.approx(0.03)
+    assert (
+        GATEWAY_REQUESTS_TOTAL.labels(
+            endpoint="embeddings",
+            tier="embedding",
+            model="qwen/qwen3-embedding-8b",
+            status="ok",
+        )._value.get()
+        == before_reqs + 1
+    )
+    assert GATEWAY_COST_USD_TOTAL.labels(
+        endpoint="embeddings", tier="embedding"
+    )._value.get() == pytest.approx(before_cost + 0.03)
 
     # Subsequent chat OR embed call must be blocked by the shared USD cap.
     with pytest.raises(BudgetExceededError):

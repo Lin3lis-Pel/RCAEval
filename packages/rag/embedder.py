@@ -7,20 +7,11 @@ from typing import Protocol
 
 import httpx
 
-from packages.gateway.client import (
-    GatewayConfig,
-    OpenRouterGateway,
-    fit_embedding_dimensions,
-    sanitize_embedding_text,
-)
+from packages.gateway.client import GatewayConfig, OpenRouterGateway
 
 DEFAULT_EMBEDDING_MODEL = "qwen/qwen3-embedding-8b"
 DEFAULT_EMBEDDING_DIMENSIONS = 384
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-
-# Re-exported for callers/tests inspecting sanitization or Matryoshka helpers directly.
-_sanitize_text = sanitize_embedding_text
-_fit_dimensions = fit_embedding_dimensions
 
 
 class Embedder(Protocol):

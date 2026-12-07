@@ -11,11 +11,12 @@ from collections.abc import Callable
 from typing import Literal, TypeVar
 
 from mcp.server.mcpserver import MCPServer
-from prometheus_client import Counter
+from opentelemetry import trace
+from prometheus_client import Counter, start_http_server
 
 from packages.common.config import Settings, get_settings
 from packages.common.logging import configure_logging
-from packages.gateway.client import GatewayConfig, OpenRouterGateway
+from packages.gateway.client import GatewayConfig, OpenRouterGateway, is_configured_api_key
 from packages.rag.embedder import OpenRouterEmbedder
 from packages.rag.retriever import CollectionName, HybridRetriever, RetrievalMode
 from services.mcp_server.tools import (
@@ -34,17 +35,21 @@ MCP_TOOL_CALLS_TOTAL = Counter(
     ["tool_name", "status"],
 )
 
+_TRACER = trace.get_tracer("aegis.mcp_server")
 _T = TypeVar("_T")
 
 
 def _instrument_call(tool_name: str, fn: Callable[[], _T]) -> _T:
-    try:
-        result = fn()
-        MCP_TOOL_CALLS_TOTAL.labels(tool_name=tool_name, status="ok").inc()
-        return result
-    except Exception:
-        MCP_TOOL_CALLS_TOTAL.labels(tool_name=tool_name, status="error").inc()
-        raise
+    with _TRACER.start_as_current_span(f"mcp.tool.{tool_name}") as span:
+        span.set_attribute("mcp.tool.name", tool_name)
+        try:
+            result = fn()
+            MCP_TOOL_CALLS_TOTAL.labels(tool_name=tool_name, status="ok").inc()
+            return result
+        except Exception as exc:
+            span.record_exception(exc)
+            MCP_TOOL_CALLS_TOTAL.labels(tool_name=tool_name, status="error").inc()
+            raise
 
 
 def build_default_toolkit(
@@ -58,8 +63,8 @@ def build_default_toolkit(
 
     embedder: OpenRouterEmbedder | None = None
     if enable_embeddings:
-        api_key = cfg.openrouter_api_key.get_secret_value().strip()
-        if api_key and not api_key.startswith(("replace_with_", "paste_your_")):
+        api_key = cfg.openrouter_api_key.get_secret_value()
+        if is_configured_api_key(api_key):
             gateway = OpenRouterGateway(GatewayConfig.from_settings(cfg))
             embedder = OpenRouterEmbedder(
                 model=cfg.embedding_model,
@@ -216,9 +221,18 @@ def main(argv: list[str] | None = None) -> int:
         choices=["stdio", "streamable-http"],
         default="stdio",
     )
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        default=9102,
+        help="Prometheus /metrics HTTP port (set 0 to disable).",
+    )
     args = parser.parse_args(argv)
     settings = get_settings()
     configure_logging(settings.log_level)
+
+    if args.metrics_port > 0:
+        start_http_server(args.metrics_port)
 
     toolkit = build_default_toolkit(settings)
     server = create_mcp_server(toolkit)
