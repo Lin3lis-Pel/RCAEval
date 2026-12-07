@@ -9,6 +9,7 @@ description = "Enterprise Agentic RAG and Real-Time AIOps Root Cause Analysis pl
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
+    "drain3>=0.9.11",
     "httpx>=0.28.0",
     "huggingface-hub>=0.27.0",
     "pandas>=2.2.3",
@@ -72,6 +73,10 @@ warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["drain3.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
