@@ -6,8 +6,25 @@ Enterprise-style autonomous incident investigation and Root Cause Analysis (RCA)
 * **Unified PostgreSQL 16 Storage (`pgvector` + `tsvector`):** Single database holding rolling telemetry windows, normal service baselines, incident state, hybrid RAG embeddings, and full-text search (maps 1:1 to GCP Cloud SQL).
 * **Zero-Leakage 80/20 Split:** 80% historical incidents build service baselines, Drain3 log templates, and postmortem memory; 20% held-out incidents are replayed live via **Apache Kafka (KRaft)** and used for benchmark evaluation.
 * **CNCF Standards:** **CloudEvents v1.0** alert envelopes on `incidents.alerts`, **OpenTelemetry** tracing (exporting to Arize Phoenix locally / GCP Cloud Trace in production), and **Prometheus** `/metrics` instrumentation.
-* **OpenRouter Multi-Model Gateway:** Tiered routing across cost-effective worker models (e.g., DeepSeek, Qwen) and frontier models reserved for LLM-as-a-Judge faithfulness grading, with fallback chains, PII redaction, and hard `MAX_COST_USD` caps.
+* **OpenRouter Multi-Model Gateway:** Tiered routing across cost-effective worker models (`xiaomi/mimo-v2.6-flash`, `deepseek/deepseek-v4.1-flash-1017`), `qwen/qwen3-embedding-8b` embeddings, and `meta/muse-ember` for LLM-as-a-Judge faithfulness grading, with fallback chains, PII redaction, and hard `MAX_COST_USD` caps.
 * **MCP Tool Boundary & LangGraph Agent:** Agent investigates live anomalies strictly through typed MCP tools (`metrics`, `traces`, `logs`, `knowledge_base`, `topology`) with citation verification before emitting structured RCA reports.
+
+## Key Engineering Decisions
+See `docs/adr/` for full Architecture Decision Records:
+1. **Single-Database PostgreSQL (`pgvector` + `tsvector`) ([ADR-0001](docs/adr/0001-unified-postgresql-storage.md)):** Avoided introducing a separate vector database or analytical engine (removed DuckDB in favor of native `pandas`/`pyarrow` Parquet reads). Drain3 collapses millions of noisy log lines into a few thousand unique templates, keeping the vector corpus small enough for sub-5 ms `pgvector` HNSW cosine search combined with `tsvector` GIN full-text search via Reciprocal Rank Fusion (RRF), while mapping 1:1 to GCP Cloud SQL.
+2. **Apache Kafka (KRaft) + CloudEvents v1.0 ([ADR-0002](docs/adr/0002-kafka-kraft-and-cloudevents.md)):** Single-container KRaft mode eliminates ZooKeeper overhead locally while preserving standard Kafka semantics for GCP Managed Kafka migration. Alert payloads use the CNCF CloudEvents v1.0 envelope.
+3. **Pluggable Embeddings (`qwen/qwen3-embedding-8b` @ 384 dims):** Started with Alibaba's 8B Qwen3 embedding model via OpenRouter (~$0.01–$0.02/M tokens) behind an `Embedder` protocol, using Matryoshka truncation + L2 normalization to `384` dimensions so future Phase 6 experiments can benchmark Qwen3, OpenAI, and local ONNX models apples-to-apples against the same `vector(384)` schema.
+4. **Cost-Tiered Multi-Model Routing:** Separate fast worker (`xiaomi/mimo-v2.6-flash`), reasoning (`deepseek/deepseek-v4.1-flash-1017`), and judge (`meta/muse-ember`) tiers keep multi-step agent loops inexpensive while preserving objective ground-truth RCA scoring (`root_cause_service`, `fault`) at zero API cost.
+5. **Pre-Injection Baseline Isolation & DB-Level Leakage Provenance:** Service baselines read strictly `time < inject_time` from `manifest.train_cases` only and persist `source_case_ids TEXT[]` so automated integration tests verify zero held-out `test_cases` ever enter `service_baselines` or `historical_postmortems`.
+
+## Engineering Log: Issues Encountered & Resolutions
+Real friction points hit during development and how each was resolved:
+* **Sock Shop lacks distributed traces in `RCAEval`:** Auditing `cases.parquet` revealed `re2ss`/`re3ss` have `has_logs=True` but `has_traces=False`. Filtered strictly on `has_logs & has_traces`, establishing the true 3-modality dataset at **239 cases** (`ob` = 120, `tt` = 119).
+* **Real `traces.parquet` schema quirks:** Live Parquet inspection caught three traps before locking Postgres DDL: `traces.time` is a short `"HH:MM"` clock string (true Unix timestamps live in `startTimeMillis`/`startTime`), `duration` is in **microseconds** (normalized to `duration_ms`), and `statusCode` is nullable (`None` in Train Ticket, gRPC codes `0/4/12/14` in Online Boutique). Updated `TraceSpanEvent` and `live_traces` accordingly.
+* **Suite imbalance starving RE3 in `dev` held-out splits:** Two-axis code review caught that uniform proportional capacity allocation gave all 10 `dev` test slots to larger RE2 strata and `0` to RE3 code-level bugs. Fixed via suite-first proportional allocation (`StratumKey(suite, system, fault)`) with an imbalanced regression test, yielding `7 RE2 / 3 RE3` in `dev` test splits.
+* **Apache Kafka 3.9.0 KRaft `0.0.0.0` listener rejection:** Binding `KAFKA_LISTENERS` to `0.0.0.0` failed startup validation (`advertised.listeners cannot use nonroutable meta-address 0.0.0.0`). Resolved by using empty-host bind syntax (`PLAINTEXT://:29092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092`).
+* **Windows Hugging Face symlink warnings:** `huggingface_hub` cache symlinking warns/degrades without Windows Developer Mode; resolved by copying atomically via `.part` temp files into `data/raw/`.
+* **Postgres connection hangs when Docker Desktop is closed:** Added explicit `connect_timeout=5` on `psycopg` connections so offline Docker environments fail fast instead of hanging test runs.
 
 ## Quickstart (Local)
 
@@ -18,6 +35,7 @@ Enterprise-style autonomous incident investigation and Root Cause Analysis (RCA)
 ### 2. Environment & Dependencies
 ```powershell
 Copy-Item .env.example .env
+# Set OPENROUTER_API_KEY in .env
 uv sync --dev
 ```
 To include JupyterLab & Matplotlib for local EDA:
@@ -28,33 +46,45 @@ uv sync --dev --group eda
 ### 3. Start Local Infrastructure
 Core stack (**PostgreSQL 16 + `pgvector`** and **Apache Kafka KRaft**):
 ```powershell
-docker compose up -d
+docker compose up -d --wait
 ```
 Include optional CNCF observability stack (**Arize Phoenix** + **Prometheus**):
 ```powershell
 docker compose --profile observability up -d
 ```
 
-### 4. Run Local Quality & Test Gates
+### 4. Sync Data, Migrate & Index (80% Split)
+```powershell
+uv run python -m services.pipeline.cli sync --profile dev
+uv run python -m services.pipeline.cli migrate
+uv run python -m services.pipeline.cli index
+uv run python -m services.pipeline.cli search "cartservice cpu saturation" --system ob --mode hybrid
+```
+
+### 5. Run Local Quality & Test Gates
 ```powershell
 .\scripts\dev.ps1 check
+.\scripts\dev.ps1 integration
 ```
 
 ## Repository Structure
 ```text
-├── .github/workflows/   # GitHub Actions CI pipelines
+├── .github/workflows/   # GitHub Actions CI pipelines (unit + live pgvector integration)
+├── data/
+│   ├── manifests/       # Deterministic 80/20 split_manifest.json
+│   └── runbooks/        # Curated SRE runbooks and OB/TT service topology docs
 ├── docs/adr/            # Architecture Decision Records
-├── infra/               # Postgres init SQL, Prometheus config, future GCP IaC
+├── infra/               # Postgres init SQL, migrations, Prometheus config, future GCP IaC
 ├── notebooks/           # Local EDA notebooks
 ├── packages/
 │   ├── common/          # Pydantic domain schemas, 12-factor settings, structured logging
 │   ├── gateway/         # OpenRouter multi-model router, guardrails, cost tracker
-│   └── rag/             # Drain3 log miner, Postgres hybrid retriever & reranker
+│   └── rag/             # Drain3 log miner, pluggable embedder, Postgres hybrid retriever
 ├── services/
-│   ├── pipeline/        # RCAEval Parquet loader, stratified 80/20 splitter, Postgres migrations & indexer
+│   ├── pipeline/        # RCAEval Parquet loader, 80/20 splitter, baselines, migrations, indexer
 │   ├── streaming/       # Kafka replay producer & streaming anomaly detector
 │   ├── mcp_server/      # Typed MCP tool server over telemetry and KB
 │   └── api/             # FastAPI SSE backend & LangGraph agent orchestrator
 ├── evals/               # Reproducible RAG/Agent/Model benchmark harness
-└── tests/               # Unit and integration test suites
+└── tests/               # Unit and live PostgreSQL integration test suites
 ```
