@@ -69,16 +69,13 @@ def index_training_knowledge(
     manifest = load_manifest(manifest_path)
     cases_df = pd.read_parquet(raw_dir / "cases.parquet")
 
-    # 1. Pre-injection normal baselines (80% split only)
     baselines = compute_service_baselines(manifest, cases_df, raw_dir)
     baselines_count = upsert_baselines(dsn, baselines)
 
-    # 2. Curated SRE runbooks and topology docs
     runbooks = load_runbook_documents(runbooks_dir)
     runbook_vecs = embedder.embed_texts([f"{d.title}\n\n{d.content}" for d in runbooks])
     runbooks_count = upsert_kb_documents(dsn, runbooks, runbook_vecs)
 
-    # 3. Historical incident postmortems (80% split only)
     postmortems = build_historical_postmortems(
         manifest,
         cases_df,
@@ -89,7 +86,6 @@ def index_training_knowledge(
     postmortem_vecs = embedder.embed_texts([pm.summary for pm in postmortems])
     postmortems_count = upsert_historical_postmortems(dsn, postmortems, postmortem_vecs)
 
-    # 4. Drain3 log templates mined strictly from 80% train cases
     meta_by_case = cases_df.set_index("case")[["system"]].to_dict("index")
     raw_templates: list[LogTemplateRecord] = []
     for case_id in manifest.train_cases:

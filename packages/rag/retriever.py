@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -12,7 +12,7 @@ from psycopg.types.json import Jsonb
 
 from packages.rag.embedder import Embedder
 from packages.rag.log_miner import LogTemplateRecord
-from services.pipeline.kb_builder import KBDocumentRecord, PostmortemRecord
+from packages.rag.models import KBDocumentRecord, PostmortemRecord
 
 RetrievalMode = Literal["dense", "lexical", "hybrid"]
 CollectionName = Literal["kb_documents", "historical_postmortems", "log_templates"]
@@ -42,8 +42,139 @@ class Reranker(Protocol):
     def rerank(self, query: str, hits: list[SearchHit], top_k: int) -> list[SearchHit]: ...
 
 
+@dataclass(frozen=True)
+class _CollectionQuerySpec:
+    dense_sql: str
+    lexical_sql: str
+    row_mapper: Callable[[tuple[Any, ...]], SearchHit]
+
+
 def _vector_literal(values: Sequence[float]) -> str:
     return "[" + ",".join(f"{float(v):.8f}" for v in values) + "]"
+
+
+def _map_kb_row(row: tuple[Any, ...]) -> SearchHit:
+    return SearchHit(
+        collection="kb_documents",
+        item_id=str(row[0]),
+        title=str(row[1]),
+        content=str(row[2]),
+        score=float(row[3]),
+        metadata={
+            "doc_type": row[4],
+            "system": row[5],
+            "fault_category": row[6],
+            "source_path": row[7],
+        },
+    )
+
+
+def _map_postmortem_row(row: tuple[Any, ...]) -> SearchHit:
+    fingerprint = row[7] if isinstance(row[7], dict) else json.loads(str(row[7]))
+    return SearchHit(
+        collection="historical_postmortems",
+        item_id=str(row[0]),
+        title=str(row[1]),
+        content=str(row[2]),
+        score=float(row[3]),
+        metadata={
+            "system": row[4],
+            "root_cause_service": row[5],
+            "fault": row[6],
+            "symptom_fingerprint": fingerprint,
+        },
+    )
+
+
+def _map_template_row(row: tuple[Any, ...]) -> SearchHit:
+    return SearchHit(
+        collection="log_templates",
+        item_id=f"{row[4]}:{row[5]}:{row[0]}",
+        title=str(row[1]),
+        content=str(row[2]),
+        score=float(row[3]),
+        metadata={
+            "system": row[4],
+            "service": row[5],
+            "template_id": row[0],
+            "sample_count": int(row[6]),
+            "error_rate": float(row[7]),
+        },
+    )
+
+
+_COLLECTION_SPECS: dict[CollectionName, _CollectionQuerySpec] = {
+    "kb_documents": _CollectionQuerySpec(
+        dense_sql="""
+            SELECT doc_id, title, content, 1 - (embedding <=> %s::vector) AS score,
+                   doc_type, system, fault_category, source_path
+            FROM kb_documents
+            WHERE embedding IS NOT NULL
+              AND (%s::text IS NULL OR system IS NULL OR system = 'all' OR system = %s)
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+        """,
+        lexical_sql="""
+            SELECT doc_id, title, content,
+                   ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) AS score,
+                   doc_type, system, fault_category, source_path
+            FROM kb_documents
+            WHERE content_tsv @@ websearch_to_tsquery('english', %s)
+              AND (%s::text IS NULL OR system IS NULL OR system = 'all' OR system = %s)
+            ORDER BY score DESC
+            LIMIT %s
+        """,
+        row_mapper=_map_kb_row,
+    ),
+    "historical_postmortems": _CollectionQuerySpec(
+        dense_sql="""
+            SELECT case_id, root_cause_service || ' (' || fault || ')' AS title,
+                   summary, 1 - (embedding <=> %s::vector) AS score,
+                   system, root_cause_service, fault, symptom_fingerprint
+            FROM historical_postmortems
+            WHERE embedding IS NOT NULL
+              AND (%s::text IS NULL OR system = %s)
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+        """,
+        lexical_sql="""
+            SELECT case_id, root_cause_service || ' (' || fault || ')' AS title,
+                   summary,
+                   ts_rank_cd(summary_tsv, websearch_to_tsquery('english', %s)) AS score,
+                   system, root_cause_service, fault, symptom_fingerprint
+            FROM historical_postmortems
+            WHERE summary_tsv @@ websearch_to_tsquery('english', %s)
+              AND (%s::text IS NULL OR system = %s)
+            ORDER BY score DESC
+            LIMIT %s
+        """,
+        row_mapper=_map_postmortem_row,
+    ),
+    "log_templates": _CollectionQuerySpec(
+        dense_sql="""
+            SELECT template_id, service || ':' || template_id AS title,
+                   template_text, 1 - (embedding <=> %s::vector) AS score,
+                   system, service, sample_count, error_rate
+            FROM log_templates
+            WHERE embedding IS NOT NULL
+              AND (%s::text IS NULL OR system = %s)
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+        """,
+        lexical_sql="""
+            SELECT template_id, service || ':' || template_id AS title,
+                   template_text,
+                   ts_rank_cd(template_tsv, websearch_to_tsquery('english', %s)) AS score,
+                   system, service, sample_count, error_rate
+            FROM log_templates
+            WHERE template_tsv @@ websearch_to_tsquery('english', %s)
+              AND (%s::text IS NULL OR system = %s)
+            ORDER BY score DESC
+            LIMIT %s
+        """,
+        row_mapper=_map_template_row,
+    ),
+}
 
 
 def reciprocal_rank_fusion(
@@ -79,6 +210,14 @@ def reciprocal_rank_fusion(
         )
         for key in ordered_keys
     ]
+
+
+def _execute_upsert(dsn: str, sql: str, rows: list[tuple[Any, ...]]) -> int:
+    if not rows:
+        return 0
+    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.transaction(), conn.cursor() as cur:
+        cur.executemany(sql, rows)
+    return len(rows)
 
 
 _UPSERT_KB_SQL = """
@@ -135,9 +274,6 @@ def upsert_kb_documents(
     """Upsert curated SRE runbooks and topology documents with dense vectors."""
     if len(documents) != len(embeddings):
         raise ValueError("documents and embeddings length mismatch")
-    if not documents:
-        return 0
-
     rows = [
         (
             doc.doc_id,
@@ -152,9 +288,7 @@ def upsert_kb_documents(
         )
         for doc, vec in zip(documents, embeddings, strict=True)
     ]
-    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.transaction(), conn.cursor() as cur:
-        cur.executemany(_UPSERT_KB_SQL, rows)
-    return len(rows)
+    return _execute_upsert(dsn, _UPSERT_KB_SQL, rows)
 
 
 def upsert_historical_postmortems(
@@ -165,9 +299,6 @@ def upsert_historical_postmortems(
     """Upsert 80%-split historical incident postmortems with dense vectors."""
     if len(postmortems) != len(embeddings):
         raise ValueError("postmortems and embeddings length mismatch")
-    if not postmortems:
-        return 0
-
     rows = [
         (
             pm.case_id,
@@ -181,9 +312,7 @@ def upsert_historical_postmortems(
         )
         for pm, vec in zip(postmortems, embeddings, strict=True)
     ]
-    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.transaction(), conn.cursor() as cur:
-        cur.executemany(_UPSERT_POSTMORTEM_SQL, rows)
-    return len(rows)
+    return _execute_upsert(dsn, _UPSERT_POSTMORTEM_SQL, rows)
 
 
 def upsert_log_templates(
@@ -194,9 +323,6 @@ def upsert_log_templates(
     """Upsert Drain3 log templates keyed by `(system, service, template_id)`."""
     if len(templates) != len(embeddings):
         raise ValueError("templates and embeddings length mismatch")
-    if not templates:
-        return 0
-
     rows = [
         (
             tpl.system,
@@ -209,9 +335,40 @@ def upsert_log_templates(
         )
         for tpl, vec in zip(templates, embeddings, strict=True)
     ]
-    with psycopg.connect(dsn, connect_timeout=5) as conn, conn.transaction(), conn.cursor() as cur:
-        cur.executemany(_UPSERT_TEMPLATE_SQL, rows)
-    return len(rows)
+    return _execute_upsert(dsn, _UPSERT_TEMPLATE_SQL, rows)
+
+
+def combine_candidates(
+    *,
+    query: str,
+    mode: RetrievalMode,
+    dense_hits: list[SearchHit],
+    lexical_hits: list[SearchHit],
+    top_k: int,
+    candidate_limit: int,
+    reranker: Reranker | None = None,
+    rerank: bool = False,
+) -> list[SearchHit]:
+    """Merge first-stage candidates and optionally rerank the wider pool before slicing to `top_k`.
+
+    Passing the wider `candidate_limit` pool (rather than `top_k`) into the second-stage
+    reranker allows it to promote relevant items initially ranked below `top_k`.
+    """
+    sorted_dense = sorted(dense_hits, key=lambda h: h.score, reverse=True)
+    sorted_lexical = sorted(lexical_hits, key=lambda h: h.score, reverse=True)
+
+    pool_size = candidate_limit if (rerank and reranker is not None) else top_k
+
+    if mode == "dense":
+        candidates = sorted_dense[:pool_size]
+    elif mode == "lexical":
+        candidates = sorted_lexical[:pool_size]
+    else:
+        candidates = reciprocal_rank_fusion([sorted_dense, sorted_lexical], top_k=pool_size)
+
+    if rerank and reranker is not None and candidates:
+        return reranker.rerank(query, candidates, top_k=top_k)[:top_k]
+    return candidates[:top_k]
 
 
 class HybridRetriever:
@@ -220,7 +377,7 @@ class HybridRetriever:
     def __init__(
         self,
         dsn: str,
-        embedder: Embedder,
+        embedder: Embedder | None = None,
         *,
         reranker: Reranker | None = None,
     ) -> None:
@@ -245,6 +402,8 @@ class HybridRetriever:
         candidate_limit = max(top_k * 3, 15)
         query_vec_literal: str | None = None
         if mode in ("dense", "hybrid"):
+            if self._embedder is None:
+                raise ValueError(f"An Embedder is required for retrieval mode '{mode}'")
             query_vec = self._embedder.embed_texts([query])[0]
             query_vec_literal = _vector_literal(query_vec)
 
@@ -253,246 +412,27 @@ class HybridRetriever:
 
         with psycopg.connect(self._dsn, connect_timeout=5) as conn, conn.cursor() as cur:
             for collection in collections:
+                spec = _COLLECTION_SPECS[collection]
                 if query_vec_literal is not None:
-                    dense_hits.extend(
-                        self._query_dense(
-                            cur,
-                            collection=collection,
-                            vector_literal=query_vec_literal,
-                            system=system,
-                            limit=candidate_limit,
-                        )
+                    cur.execute(
+                        spec.dense_sql,
+                        (query_vec_literal, system, system, query_vec_literal, candidate_limit),
                     )
+                    dense_hits.extend(spec.row_mapper(row) for row in cur.fetchall())
                 if mode in ("lexical", "hybrid"):
-                    lexical_hits.extend(
-                        self._query_lexical(
-                            cur,
-                            collection=collection,
-                            query=query,
-                            system=system,
-                            limit=candidate_limit,
-                        )
+                    cur.execute(
+                        spec.lexical_sql,
+                        (query, query, system, system, candidate_limit),
                     )
+                    lexical_hits.extend(spec.row_mapper(row) for row in cur.fetchall())
 
-        dense_hits.sort(key=lambda h: h.score, reverse=True)
-        lexical_hits.sort(key=lambda h: h.score, reverse=True)
-
-        if mode == "dense":
-            results = dense_hits[:top_k]
-        elif mode == "lexical":
-            results = lexical_hits[:top_k]
-        else:
-            results = reciprocal_rank_fusion([dense_hits, lexical_hits], top_k=top_k)
-
-        if rerank and self._reranker is not None and results:
-            return self._reranker.rerank(query, results, top_k=top_k)
-        return results
-
-    def _query_dense(
-        self,
-        cur: psycopg.Cursor[Any],
-        *,
-        collection: CollectionName,
-        vector_literal: str,
-        system: str | None,
-        limit: int,
-    ) -> list[SearchHit]:
-        if collection == "kb_documents":
-            cur.execute(
-                """
-                SELECT doc_id, title, content, 1 - (embedding <=> %s::vector) AS score,
-                       doc_type, system, fault_category, source_path
-                FROM kb_documents
-                WHERE embedding IS NOT NULL
-                  AND (%s::text IS NULL OR system IS NULL OR system = 'all' OR system = %s)
-                ORDER BY embedding <=> %s::vector
-                LIMIT %s
-                """,
-                (vector_literal, system, system, vector_literal, limit),
-            )
-            return [
-                SearchHit(
-                    collection="kb_documents",
-                    item_id=str(row[0]),
-                    title=str(row[1]),
-                    content=str(row[2]),
-                    score=float(row[3]),
-                    metadata={
-                        "doc_type": row[4],
-                        "system": row[5],
-                        "fault_category": row[6],
-                        "source_path": row[7],
-                    },
-                )
-                for row in cur.fetchall()
-            ]
-
-        if collection == "historical_postmortems":
-            cur.execute(
-                """
-                SELECT case_id, root_cause_service || ' (' || fault || ')' AS title,
-                       summary, 1 - (embedding <=> %s::vector) AS score,
-                       system, root_cause_service, fault, symptom_fingerprint
-                FROM historical_postmortems
-                WHERE embedding IS NOT NULL
-                  AND (%s::text IS NULL OR system = %s)
-                ORDER BY embedding <=> %s::vector
-                LIMIT %s
-                """,
-                (vector_literal, system, system, vector_literal, limit),
-            )
-            return [
-                SearchHit(
-                    collection="historical_postmortems",
-                    item_id=str(row[0]),
-                    title=str(row[1]),
-                    content=str(row[2]),
-                    score=float(row[3]),
-                    metadata={
-                        "system": row[4],
-                        "root_cause_service": row[5],
-                        "fault": row[6],
-                        "symptom_fingerprint": (
-                            row[7] if isinstance(row[7], dict) else json.loads(str(row[7]))
-                        ),
-                    },
-                )
-                for row in cur.fetchall()
-            ]
-
-        cur.execute(
-            """
-            SELECT template_id, service || ':' || template_id AS title,
-                   template_text, 1 - (embedding <=> %s::vector) AS score,
-                   system, service, sample_count, error_rate
-            FROM log_templates
-            WHERE embedding IS NOT NULL
-              AND (%s::text IS NULL OR system = %s)
-            ORDER BY embedding <=> %s::vector
-            LIMIT %s
-            """,
-            (vector_literal, system, system, vector_literal, limit),
+        return combine_candidates(
+            query=query,
+            mode=mode,
+            dense_hits=dense_hits,
+            lexical_hits=lexical_hits,
+            top_k=top_k,
+            candidate_limit=candidate_limit,
+            reranker=self._reranker,
+            rerank=rerank,
         )
-        return [
-            SearchHit(
-                collection="log_templates",
-                item_id=f"{row[4]}:{row[5]}:{row[0]}",
-                title=str(row[1]),
-                content=str(row[2]),
-                score=float(row[3]),
-                metadata={
-                    "system": row[4],
-                    "service": row[5],
-                    "template_id": row[0],
-                    "sample_count": int(row[6]),
-                    "error_rate": float(row[7]),
-                },
-            )
-            for row in cur.fetchall()
-        ]
-
-    def _query_lexical(
-        self,
-        cur: psycopg.Cursor[Any],
-        *,
-        collection: CollectionName,
-        query: str,
-        system: str | None,
-        limit: int,
-    ) -> list[SearchHit]:
-        if collection == "kb_documents":
-            cur.execute(
-                """
-                SELECT doc_id, title, content,
-                       ts_rank_cd(content_tsv, websearch_to_tsquery('english', %s)) AS score,
-                       doc_type, system, fault_category, source_path
-                FROM kb_documents
-                WHERE content_tsv @@ websearch_to_tsquery('english', %s)
-                  AND (%s::text IS NULL OR system IS NULL OR system = 'all' OR system = %s)
-                ORDER BY score DESC
-                LIMIT %s
-                """,
-                (query, query, system, system, limit),
-            )
-            return [
-                SearchHit(
-                    collection="kb_documents",
-                    item_id=str(row[0]),
-                    title=str(row[1]),
-                    content=str(row[2]),
-                    score=float(row[3]),
-                    metadata={
-                        "doc_type": row[4],
-                        "system": row[5],
-                        "fault_category": row[6],
-                        "source_path": row[7],
-                    },
-                )
-                for row in cur.fetchall()
-            ]
-
-        if collection == "historical_postmortems":
-            cur.execute(
-                """
-                SELECT case_id, root_cause_service || ' (' || fault || ')' AS title,
-                       summary,
-                       ts_rank_cd(summary_tsv, websearch_to_tsquery('english', %s)) AS score,
-                       system, root_cause_service, fault, symptom_fingerprint
-                FROM historical_postmortems
-                WHERE summary_tsv @@ websearch_to_tsquery('english', %s)
-                  AND (%s::text IS NULL OR system = %s)
-                ORDER BY score DESC
-                LIMIT %s
-                """,
-                (query, query, system, system, limit),
-            )
-            return [
-                SearchHit(
-                    collection="historical_postmortems",
-                    item_id=str(row[0]),
-                    title=str(row[1]),
-                    content=str(row[2]),
-                    score=float(row[3]),
-                    metadata={
-                        "system": row[4],
-                        "root_cause_service": row[5],
-                        "fault": row[6],
-                        "symptom_fingerprint": (
-                            row[7] if isinstance(row[7], dict) else json.loads(str(row[7]))
-                        ),
-                    },
-                )
-                for row in cur.fetchall()
-            ]
-
-        cur.execute(
-            """
-            SELECT template_id, service || ':' || template_id AS title,
-                   template_text,
-                   ts_rank_cd(template_tsv, websearch_to_tsquery('english', %s)) AS score,
-                   system, service, sample_count, error_rate
-            FROM log_templates
-            WHERE template_tsv @@ websearch_to_tsquery('english', %s)
-              AND (%s::text IS NULL OR system = %s)
-            ORDER BY score DESC
-            LIMIT %s
-            """,
-            (query, query, system, system, limit),
-        )
-        return [
-            SearchHit(
-                collection="log_templates",
-                item_id=f"{row[4]}:{row[5]}:{row[0]}",
-                title=str(row[1]),
-                content=str(row[2]),
-                score=float(row[3]),
-                metadata={
-                    "system": row[4],
-                    "service": row[5],
-                    "template_id": row[0],
-                    "sample_count": int(row[6]),
-                    "error_rate": float(row[7]),
-                },
-            )
-            for row in cur.fetchall()
-        ]

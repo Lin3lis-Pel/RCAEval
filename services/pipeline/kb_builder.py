@@ -2,46 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from packages.common.schemas import SplitManifest
 from packages.rag.log_miner import mine_log_templates
+from packages.rag.models import KBDocumentRecord, MetricAnomaly, PostmortemRecord
 from services.pipeline.baselines import BaselineKey, ServiceBaseline, parse_metric_column
 
 DEFAULT_RUNBOOKS_DIR = Path("data/runbooks")
 _MIN_STD_EPSILON = 1e-6
-
-
-@dataclass(frozen=True)
-class KBDocumentRecord:
-    """Curated SRE runbook or service topology document ready for hybrid indexing."""
-
-    doc_id: str
-    source_path: str
-    doc_type: str
-    system: str | None
-    fault_category: str | None
-    title: str
-    content: str
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class PostmortemRecord:
-    """Structured historical incident memory card built strictly from `manifest.train_cases`."""
-
-    case_id: str
-    system: str
-    root_cause_service: str
-    fault: str
-    fault_description: str
-    summary: str
-    symptom_fingerprint: dict[str, Any]
 
 
 def _parse_frontmatter(raw_text: str, source: Path) -> tuple[dict[str, str], str]:
@@ -105,12 +77,12 @@ def _top_metric_anomalies(
     inject_time: int,
     baseline_map: dict[BaselineKey, ServiceBaseline],
     top_k: int = 5,
-) -> list[dict[str, Any]]:
+) -> list[MetricAnomaly]:
     fault_df = metrics_df[metrics_df["time"] >= inject_time]
     if fault_df.empty:
         return []
 
-    scored: list[dict[str, Any]] = []
+    scored: list[MetricAnomaly] = []
     for col in fault_df.columns:
         parsed = parse_metric_column(str(col))
         if parsed is None:
@@ -132,16 +104,16 @@ def _top_metric_anomalies(
         z_score = (peak - baseline.mean) / denom
         if z_score > 0:
             scored.append(
-                {
-                    "service": service,
-                    "metric": metric_name,
-                    "peak": round(peak, 4),
-                    "baseline_mean": round(baseline.mean, 4),
-                    "z_score": round(float(z_score), 2),
-                }
+                MetricAnomaly(
+                    service=service,
+                    metric=metric_name,
+                    peak=round(peak, 4),
+                    baseline_mean=round(baseline.mean, 4),
+                    z_score=round(float(z_score), 2),
+                )
             )
 
-    scored.sort(key=lambda item: float(item["z_score"]), reverse=True)
+    scored.sort(key=lambda item: item.z_score, reverse=True)
     return scored[:top_k]
 
 
@@ -204,8 +176,7 @@ def build_historical_postmortems(
 
         anomaly_text = (
             "; ".join(
-                f"{a['service']}.{a['metric']} (z={a['z_score']}, peak={a['peak']})"
-                for a in top_anomalies
+                f"{a.service}.{a.metric} (z={a.z_score}, peak={a.peak})" for a in top_anomalies
             )
             or "no strong metric spike above baseline"
         )
@@ -228,7 +199,7 @@ def build_historical_postmortems(
                 fault_description=fault_desc,
                 summary=summary,
                 symptom_fingerprint={
-                    "top_metric_anomalies": top_anomalies,
+                    "top_metric_anomalies": [a.to_dict() for a in top_anomalies],
                     "top_error_templates": error_templates,
                 },
             )

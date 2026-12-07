@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import cast
 
 import structlog
 
-from packages.common.config import get_settings
+from packages.common.config import Settings, get_settings
 from packages.common.logging import configure_logging
 from packages.common.schemas import DatasetProfile
 from packages.rag.embedder import OpenRouterEmbedder
-from packages.rag.retriever import HybridRetriever
+from packages.rag.retriever import ALL_COLLECTIONS, CollectionName, HybridRetriever
 from services.pipeline.indexer import index_training_knowledge
 from services.pipeline.kb_builder import DEFAULT_RUNBOOKS_DIR
 from services.pipeline.migrations import DEFAULT_MIGRATIONS_DIR, apply_migrations
@@ -19,6 +20,15 @@ from services.pipeline.splitter import DEFAULT_DEV_MAX_CASES
 from services.pipeline.sync import sync_dataset
 
 logger = structlog.get_logger(__name__)
+
+
+def _build_embedder(settings: Settings) -> OpenRouterEmbedder:
+    return OpenRouterEmbedder(
+        api_key=settings.openrouter_api_key.get_secret_value(),
+        model=settings.embedding_model,
+        dimensions=settings.embedding_dimensions,
+        base_url=settings.openrouter_base_url,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -61,6 +71,13 @@ def main(argv: list[str] | None = None) -> int:
     search_parser.add_argument("query", type=str)
     search_parser.add_argument("--mode", choices=["dense", "lexical", "hybrid"], default="hybrid")
     search_parser.add_argument("--system", type=str, default=None)
+    search_parser.add_argument(
+        "--collections",
+        nargs="+",
+        choices=list(ALL_COLLECTIONS),
+        default=list(ALL_COLLECTIONS),
+        help="Restrict search to specific PostgreSQL RAG tables.",
+    )
     search_parser.add_argument("--top-k", type=int, default=5)
 
     args = parser.parse_args(argv)
@@ -76,28 +93,24 @@ def main(argv: list[str] | None = None) -> int:
         applied = apply_migrations(settings.postgres_dsn, args.migrations_dir)
         logger.info("migrations_complete", newly_applied=applied)
     elif args.command == "index":
-        embedder = OpenRouterEmbedder(
-            api_key=settings.openrouter_api_key.get_secret_value(),
-            model=settings.embedding_model,
-            dimensions=settings.embedding_dimensions,
-            base_url=settings.openrouter_base_url,
-        )
         index_training_knowledge(
             data_dir=args.data_dir,
             dsn=settings.postgres_dsn,
-            embedder=embedder,
+            embedder=_build_embedder(settings),
             runbooks_dir=args.runbooks_dir,
             max_log_rows_per_service=args.max_log_rows_per_service,
         )
     elif args.command == "search":
-        embedder = OpenRouterEmbedder(
-            api_key=settings.openrouter_api_key.get_secret_value(),
-            model=settings.embedding_model,
-            dimensions=settings.embedding_dimensions,
-            base_url=settings.openrouter_base_url,
-        )
+        embedder = None if args.mode == "lexical" else _build_embedder(settings)
         retriever = HybridRetriever(settings.postgres_dsn, embedder)
-        hits = retriever.search(args.query, mode=args.mode, system=args.system, top_k=args.top_k)
+        selected_collections = cast(list[CollectionName], args.collections)
+        hits = retriever.search(
+            args.query,
+            mode=args.mode,
+            system=args.system,
+            collections=selected_collections,
+            top_k=args.top_k,
+        )
         for rank, hit in enumerate(hits, start=1):
             print(f"{rank}. [{hit.collection}] {hit.title} (score={hit.score:.4f})")
             print(f"   {hit.content[:160].replace(chr(10), ' ')}")

@@ -65,6 +65,30 @@ def test_mine_log_templates_collapses_variable_tokens_and_tracks_error_rates() -
 
 
 @pytest.mark.unit
+def test_mine_log_templates_flags_warning_messages_in_error_rate() -> None:
+    logs_df = pd.DataFrame(
+        [
+            {
+                "timestamp": 1705353900,
+                "container_name": "ts-route-service",
+                "message": "WARN connection pool nearing limit: 95 active",
+            },
+            {
+                "timestamp": 1705353901,
+                "container_name": "ts-route-service",
+                "message": "WARN connection pool nearing limit: 99 active",
+            },
+        ]
+    )
+
+    templates = mine_log_templates(logs_df, system="tt")
+
+    assert len(templates) == 1
+    assert templates[0].sample_count == 2
+    assert templates[0].error_rate == 1.0
+
+
+@pytest.mark.unit
 def test_mine_log_templates_returns_empty_list_for_empty_dataframe() -> None:
     empty_df = pd.DataFrame(columns=["timestamp", "container_name", "message"])
 
