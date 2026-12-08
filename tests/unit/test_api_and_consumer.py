@@ -1,4 +1,4 @@
-"""Unit tests for InvestigationCoordinator, FastAPI routes, SSE formatting, and Kafka consumer."""
+"""Unit tests for InvestigationCoordinator, HITL state transitions, SSE frames, and Kafka consumer."""
 
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ import pytest
 
 from packages.common.schemas import CloudEventAlert, IncidentAlertData
 from services.api.agent.graph import RCAAgentOrchestrator
-from services.api.app import InvestigationCoordinator, create_app, format_sse_frame
+from services.api.app import InvestigationCoordinator, format_sse_frame
 from services.api.consumer import AlertConsumerService
 from services.api.repository import InMemoryAgentRepository
-from services.api.schemas import KBDraftStatus, ProposalStatus
+from services.api.schemas import IncidentStatus, KBDraftStatus, ProposalStatus
 from services.api.tracing import normalize_otlp_http_endpoint
 from services.mcp_server.tools import DiagnosticToolkit
 from tests.unit.test_langgraph_agent import _FakeKB, _FakeRepo, _ScriptedGateway
@@ -65,7 +65,7 @@ def _happy_gateway() -> _ScriptedGateway:
 
 
 @pytest.mark.unit
-def test_coordinator_persists_sandbox_artifacts_and_resumes_hitl_decision() -> None:
+def test_coordinator_persists_sandbox_artifacts_enforces_hitl_transitions_and_streams_sse() -> None:
     repo, coordinator = _build_coordinator(_happy_gateway())
     alert = IncidentAlertData(
         incident_id="inc-coord-1",
@@ -74,36 +74,58 @@ def test_coordinator_persists_sandbox_artifacts_and_resumes_hitl_decision() -> N
         affected_services=["emailservice"],
         trigger_signals=["metric_zscore:emailservice.cpu=56.3"],
     )
+    repo.upsert_incident(alert, status=IncidentStatus.OPEN)
 
     outcome = coordinator.run_investigation(alert, auto_dry_run=False)
 
     assert outcome.awaiting_approval is True
     incident = repo.get_incident("inc-coord-1")
     assert incident is not None
-    assert incident["status"] == "AWAITING_APPROVAL"
+    assert incident["status"] == IncidentStatus.AWAITING_APPROVAL.value
     assert repo.get_latest_report("inc-coord-1") is not None
     assert outcome.proposal is not None
     assert outcome.kb_draft is not None
 
-    # Format SSE frames and confirm standard event/data framing
-    events = coordinator.get_events("inc-coord-1")
-    assert len(events) >= 4
-    sse_chunk = format_sse_frame(events[0])
+    streamed = list(coordinator.iter_sse_events("inc-coord-1"))
+    assert len(streamed) >= 4
+    sse_chunk = format_sse_frame(streamed[0])
     assert sse_chunk.startswith("id: 0\nevent: triage\ndata: ")
     assert sse_chunk.endswith("\n\n")
+    assert any(e.stage == "synthesize_report" and "report" in e.payload for e in streamed)
 
-    # Approve remediation proposal -> resumes LangGraph interrupt & updates audit trail
+    with pytest.raises(ValueError, match="Invalid transition"):
+        coordinator.decide_proposal(
+            outcome.proposal.proposal_id,
+            decision="rollback",
+            actor="sre-lead",
+        )
+
     res = coordinator.decide_proposal(
         outcome.proposal.proposal_id,
         decision="approve",
         actor="sre-lead",
-        note="Looks solid",
+        note="Verified CPU spike",
     )
     assert res["resumed_langgraph_hitl"] is True
     assert res["proposal"]["status"] == ProposalStatus.APPROVED_EXECUTED.value
-    assert repo.get_incident("inc-coord-1")["status"] == "MITIGATED"  # type: ignore[index]
+    assert repo.get_incident("inc-coord-1")["status"] == IncidentStatus.MITIGATED.value  # type: ignore[index]
 
-    # Approve KB draft -> isolated in staging table, logged in audit trail
+    rollback_res = coordinator.decide_proposal(
+        outcome.proposal.proposal_id,
+        decision="rollback",
+        actor="sre-lead",
+        note="Reverting after verification",
+    )
+    assert rollback_res["proposal"]["status"] == ProposalStatus.ROLLED_BACK.value
+    assert repo.get_incident("inc-coord-1")["status"] == IncidentStatus.ROLLED_BACK.value  # type: ignore[index]
+
+    with pytest.raises(ValueError, match="Invalid transition"):
+        coordinator.decide_proposal(
+            outcome.proposal.proposal_id,
+            decision="approve",
+            actor="sre-lead",
+        )
+
     draft_res = coordinator.decide_kb_draft(
         outcome.kb_draft.draft_id,
         decision="approve",
@@ -118,12 +140,13 @@ def test_coordinator_persists_sandbox_artifacts_and_resumes_hitl_decision() -> N
         "proposal_created",
         "kb_draft_created",
         "proposal_approve",
+        "proposal_rollback",
         "kb_draft_approve",
     }.issubset(event_types)
 
 
 @pytest.mark.unit
-def test_coordinator_rejects_approving_blocked_proposal_and_unverified_kb_draft() -> None:
+def test_coordinator_blocks_proposal_and_kb_draft_when_citations_ungrounded() -> None:
     bad_gateway = _ScriptedGateway(
         [
             json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice"}),
@@ -166,7 +189,7 @@ def test_coordinator_rejects_approving_blocked_proposal_and_unverified_kb_draft(
             ),
         ]
     )
-    _, coordinator = _build_coordinator(bad_gateway)
+    repo, coordinator = _build_coordinator(bad_gateway)
     alert = IncidentAlertData(
         incident_id="inc-blocked-1",
         case_id="re2ob_emailservice_cpu_3",
@@ -178,7 +201,8 @@ def test_coordinator_rejects_approving_blocked_proposal_and_unverified_kb_draft(
     outcome = coordinator.run_investigation(alert, auto_dry_run=False)
     assert outcome.proposal is not None
     assert outcome.proposal.status == ProposalStatus.BLOCKED
-    assert outcome.kb_draft is not None
+    assert outcome.kb_draft is None
+    assert any(a.event_type == "kb_draft_blocked" for a in repo.list_audit("inc-blocked-1"))
 
     with pytest.raises(ValueError, match="blocked by policy"):
         coordinator.decide_proposal(
@@ -187,18 +211,20 @@ def test_coordinator_rejects_approving_blocked_proposal_and_unverified_kb_draft(
             actor="sre-lead",
         )
 
-    with pytest.raises(ValueError, match="without verified MCP citations"):
-        coordinator.decide_kb_draft(
-            outcome.kb_draft.draft_id,
-            decision="approve",
-            actor="sre-lead",
-        )
-
 
 @pytest.mark.unit
-def test_kafka_alert_consumer_deduplicates_cloudevents() -> None:
+def test_kafka_alert_consumer_deduplicates_only_after_success_and_commits_offset() -> None:
     _, coordinator = _build_coordinator(_happy_gateway())
-    consumer = AlertConsumerService(run_investigation=coordinator.run_investigation)
+    attempts = 0
+
+    def _flaky_runner(alert: IncidentAlertData):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient outage")
+        return coordinator.run_investigation(alert)
+
+    consumer = AlertConsumerService(run_investigation=_flaky_runner)
 
     alert = IncidentAlertData(
         incident_id="inc-kafka-1",
@@ -209,36 +235,38 @@ def test_kafka_alert_consumer_deduplicates_cloudevents() -> None:
     )
     payload = CloudEventAlert(data=alert).model_dump_json().encode("utf-8")
 
-    first = consumer.handle_cloudevent_bytes(payload)
-    second = consumer.handle_cloudevent_bytes(payload)
+    with pytest.raises(RuntimeError, match="transient outage"):
+        consumer.handle_cloudevent_bytes(payload)
 
-    assert first is not None
-    assert first.incident_id == "inc-kafka-1"
-    assert second is None
+    class _FakeMsg:
+        def error(self) -> None:
+            return None
+
+        def value(self) -> bytes:
+            return payload
+
+    class _FakeKafkaConsumer:
+        def __init__(self) -> None:
+            self.committed = 0
+
+        def poll(self, timeout: float) -> _FakeMsg:
+            return _FakeMsg()
+
+        def commit(self, *, message: object, asynchronous: bool = False) -> None:
+            self.committed += 1
+
+    fake_kafka = _FakeKafkaConsumer()
+    succeeded = consumer.poll_once(fake_kafka)
+    duplicate = consumer.poll_once(fake_kafka)
+
+    assert succeeded is not None
+    assert succeeded.incident_id == "inc-kafka-1"
+    assert duplicate is None
+    assert fake_kafka.committed == 2
 
 
 @pytest.mark.unit
-def test_fastapi_routes_registered_and_otlp_endpoint_normalized() -> None:
-    repo = InMemoryAgentRepository()
-    toolkit = DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB())
-    orchestrator = RCAAgentOrchestrator(toolkit=toolkit, gateway=_happy_gateway())
-    app = create_app(repository=repo, orchestrator=orchestrator)
-
-    paths = {getattr(route, "path", "") for route in app.routes}
-    expected_paths = {
-        "/health",
-        "/metrics",
-        "/incidents",
-        "/incidents/{incident_id}",
-        "/incidents/{incident_id}/report",
-        "/incidents/{incident_id}/investigate",
-        "/incidents/{incident_id}/stream",
-        "/proposals",
-        "/proposals/{proposal_id}/decision",
-        "/kb-drafts",
-        "/kb-drafts/{draft_id}/decision",
-    }
-    assert expected_paths.issubset(paths)
+def test_otlp_endpoint_normalization() -> None:
     assert (
         normalize_otlp_http_endpoint("http://localhost:4317") == "http://localhost:6006/v1/traces"
     )

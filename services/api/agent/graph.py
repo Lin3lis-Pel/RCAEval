@@ -37,6 +37,7 @@ from services.api.agent.verifier import (
     verify_citations,
 )
 from services.api.schemas import (
+    DECISION_TO_PROPOSAL_STATUS,
     ActionType,
     EvidenceCitation,
     EvidenceSourceType,
@@ -48,6 +49,7 @@ from services.api.schemas import (
     RCAReport,
     RemediationProposal,
     TelemetryUsage,
+    TimelineEvent,
 )
 from services.mcp_server.tools import DiagnosticToolkit
 
@@ -206,7 +208,7 @@ def _infer_fault_from_ledger(ledger: ToolEvidenceLedger, fallback: str = "cpu") 
             return "f3"
         if "latency" in metric or "delay" in metric:
             return "delay"
-    if ledger.trace_ids:
+    if ledger.trace_records:
         return "f3"
     return fallback
 
@@ -248,7 +250,12 @@ class RCAAgentOrchestrator:
         self._checkpointer = MemorySaver()
         self._ledgers: dict[str, ToolEvidenceLedger] = {}
         self._event_buffers: dict[str, list[InvestigationEvent]] = {}
+        self._hitl_pause_emitted: set[str] = set()
         self._compiled = self._build_graph()
+
+    def set_event_callback(self, callback: EventCallback | None) -> None:
+        """Attach or replace the live event sink invoked as each LangGraph node completes."""
+        self._on_event = callback
 
     def _emit(
         self,
@@ -505,12 +512,13 @@ class RCAAgentOrchestrator:
                     "snippet": f"Observed anomalous metric {first_m.service}.{first_m.metric_name}",
                 }
             )
-        if ledger.trace_ids:
-            sample_tid = next(iter(ledger.trace_ids))
+        if ledger.trace_records:
+            sample_rec = ledger.trace_records[0]
+            sample_tid = next(iter(sample_rec.identifiers))
             citations.append(
                 {
                     "source_type": EvidenceSourceType.TRACE.value,
-                    "service": root_service if root_service in ledger.trace_services else None,
+                    "service": root_service if root_service in sample_rec.services else None,
                     "identifier": sample_tid,
                     "snippet": f"Failing trace chain {sample_tid}",
                 }
@@ -599,10 +607,15 @@ class RCAAgentOrchestrator:
                 f"{feedback_block}\n"
                 "Citation identifier rules (must match tool outputs verbatim):\n"
                 "- metric: identifier=<metric_name> (e.g. 'cpu'), service=<service>, timestamp=<first_breach_ts or peak_ts>\n"
-                "- trace: identifier=<sample_trace_id or operation>, service=<service>\n"
+                "- trace: identifier=<sample_trace_id, sample_span_id, or operation>, service=<service>\n"
                 "- log: identifier=<template_id>, service=<service>\n"
                 "- runbook / postmortem: identifier=<item_id from search_knowledge_base>\n"
                 "- topology: identifier='<caller>-><callee>'\n"
+                "Allowed proposed_action parameter schemas:\n"
+                '- scale_replicas: {"replicas": <int 1..10>, "previous_replicas": <int >=1>}\n'
+                '- restart_service: {"max_pods": <int 1..2>}\n'
+                '- rollback_release: {"revision_offset": <int 1..5>}\n'
+                '- apply_circuit_breaker: {"error_threshold_pct": <5..90>, "timeout_ms": <100..30000>}\n'
                 "Return STRICT JSON. "
                 + (
                     "If more targeted MCP inspection is needed (e.g. checking a downstream leaf's metrics/topology), return "
@@ -829,6 +842,18 @@ class RCAAgentOrchestrator:
             latency_ms = max(
                 0.0, (time.perf_counter() - float(state.get("started_at_perf", 0.0))) * 1000.0
             )
+            timeline = [
+                TimelineEvent(
+                    timestamp=cit.timestamp,
+                    service=cit.service or root_service,
+                    source=cit.source_type,
+                    description=(cit.snippet or f"{cit.source_type.value}:{cit.identifier}")[:500],
+                )
+                for cit in sorted(
+                    verified_citations,
+                    key=lambda c: (c.timestamp is None, c.timestamp or 0),
+                )
+            ]
             report = RCAReport(
                 incident_id=incident_id,
                 case_id=state["case_id"],
@@ -838,6 +863,7 @@ class RCAAgentOrchestrator:
                 confidence=confidence,
                 ranked_candidates=ranked,
                 summary=str(draft.get("summary") or ""),
+                timeline=timeline,
                 evidence_citations=verified_citations,
                 remediation_steps=remediation_steps,
                 citations_verified=citations_verified,
@@ -851,27 +877,29 @@ class RCAAgentOrchestrator:
                 ),
             )
 
-            kb_draft = KBStagingDraft(
-                incident_id=incident_id,
-                report_id=report.report_id,
-                case_id=state["case_id"],
-                system=state["system"],
-                root_cause_service=root_service,
-                fault_category=fault_category,
-                title=f"[{state['system']}] {root_service} ({fault_category}) — {state['case_id']}",
-                summary=report.summary or f"Root cause {root_service} ({fault_category}).",
-                remediation_steps=remediation_steps,
-                citations_verified=citations_verified,
-                status=KBDraftStatus.DRAFT,
-            )
+            # Enforce ADR-0003 citation-before-action gate on KB staging drafts as well as
+            # remediation proposals so ungrounded diagnoses never enter staging memory.
+            kb_draft_json: dict[str, Any] | None = None
+            if citations_verified:
+                kb_draft = KBStagingDraft(
+                    incident_id=incident_id,
+                    report_id=report.report_id,
+                    case_id=state["case_id"],
+                    system=state["system"],
+                    root_cause_service=root_service,
+                    fault_category=fault_category,
+                    title=f"[{state['system']}] {root_service} ({fault_category}) — {state['case_id']}",
+                    summary=report.summary or f"Root cause {root_service} ({fault_category}).",
+                    remediation_steps=remediation_steps,
+                    citations_verified=True,
+                    status=KBDraftStatus.DRAFT,
+                )
+                kb_draft_json = kb_draft.model_dump(mode="json")
 
             proposal_json: dict[str, Any] | None = None
             raw_action = draft.get("proposed_action")
             if isinstance(raw_action, dict) and raw_action.get("action_type"):
-                try:
-                    action_type = ActionType(str(raw_action["action_type"]))
-                except ValueError:
-                    action_type = ActionType.RESTART_SERVICE
+                raw_action_type = str(raw_action["action_type"]).strip()
                 target_service = str(raw_action.get("target_service") or root_service)
                 params = raw_action.get("parameters")
                 safe_params = params if isinstance(params, dict) else {}
@@ -881,7 +909,7 @@ class RCAAgentOrchestrator:
                     else ()
                 )
                 policy = evaluate_remediation_policy(
-                    action_type=action_type,
+                    action_type=raw_action_type,
                     target_service=target_service,
                     parameters=safe_params,
                     system=state["system"],
@@ -891,14 +919,14 @@ class RCAAgentOrchestrator:
                 )
                 AGENT_POLICY_DECISIONS_TOTAL.labels(
                     outcome="allowed" if policy.allowed else "blocked",
-                    action_type=action_type.value,
+                    action_type=raw_action_type,
                 ).inc()
                 proposal = RemediationProposal(
                     incident_id=incident_id,
                     report_id=report.report_id,
                     case_id=state["case_id"],
                     system=state["system"],
-                    action_type=action_type,
+                    action_type=raw_action_type,
                     target_service=target_service,
                     parameters=safe_params,
                     risk_tier=policy.risk_tier,
@@ -919,6 +947,7 @@ class RCAAgentOrchestrator:
                 outcome="synthesized",
                 citations_verified=str(citations_verified).lower(),
             ).inc()
+            report_payload = report.model_dump(mode="json")
             self._emit(
                 incident_id,
                 stage="synthesize_report",
@@ -931,13 +960,14 @@ class RCAAgentOrchestrator:
                     "report_id": report.report_id,
                     "citations_verified": citations_verified,
                     "proposal_status": proposal_json["status"] if proposal_json else None,
+                    "report": report_payload,
                 },
             )
 
             return {
-                "report_json": report.model_dump(mode="json"),
+                "report_json": report_payload,
                 "proposal_json": proposal_json,
-                "kb_draft_json": kb_draft.model_dump(mode="json"),
+                "kb_draft_json": kb_draft_json,
             }
 
     def _node_approval_gate(self, state: AgentGraphState) -> dict[str, Any]:
@@ -956,18 +986,22 @@ class RCAAgentOrchestrator:
             )
             return {}
 
-        self._emit(
-            state["incident_id"],
-            stage="approval_gate",
-            message=(
-                f"Paused at HITL approval gate for `{proposal_json['action_type']}` on "
-                f"`{proposal_json['target_service']}`."
-            ),
-            cost_usd=float(state.get("cost_usd", 0.0)),
-            payload={"proposal_id": proposal_json.get("proposal_id")},
-        )
+        # LangGraph re-executes the node body on resume; guard the pause event so SSE
+        # subscribers do not receive duplicate "Paused at HITL" frames.
+        incident_id = state["incident_id"]
+        if incident_id not in self._hitl_pause_emitted:
+            self._hitl_pause_emitted.add(incident_id)
+            self._emit(
+                incident_id,
+                stage="approval_gate",
+                message=(
+                    f"Paused at HITL approval gate for `{proposal_json['action_type']}` on "
+                    f"`{proposal_json['target_service']}`."
+                ),
+                cost_usd=float(state.get("cost_usd", 0.0)),
+                payload={"proposal_id": proposal_json.get("proposal_id")},
+            )
 
-        # LangGraph interrupt pauses graph execution at this checkpoint until an SRE decides.
         resume_payload = interrupt(
             {
                 "proposal_id": proposal_json["proposal_id"],
@@ -979,25 +1013,24 @@ class RCAAgentOrchestrator:
         )
 
         decision_data = resume_payload if isinstance(resume_payload, dict) else {}
-        decision = str(decision_data.get("decision", "reject")).lower()
+        decision_raw = str(decision_data.get("decision", "reject")).lower()
         actor = str(decision_data.get("actor", "sre"))
         note = str(decision_data.get("note", ""))
 
-        status_map = {
-            "approve": ProposalStatus.APPROVED_EXECUTED.value,
-            "reject": ProposalStatus.REJECTED.value,
-            "rollback": ProposalStatus.ROLLED_BACK.value,
-        }
+        resolved_status = DECISION_TO_PROPOSAL_STATUS.get(
+            cast(Literal["approve", "reject", "rollback"], decision_raw),
+            ProposalStatus.REJECTED,
+        )
         updated = dict(proposal_json)
-        updated["status"] = status_map.get(decision, ProposalStatus.REJECTED.value)
+        updated["status"] = resolved_status.value
         updated["decided_by"] = actor
         updated["decision_note"] = note
         updated["decided_at"] = datetime.now(UTC).isoformat()
 
         self._emit(
-            state["incident_id"],
+            incident_id,
             stage="approval_gate",
-            message=f"HITL decision '{decision}' by {actor}: status={updated['status']}.",
+            message=f"HITL decision '{decision_raw}' by {actor}: status={updated['status']}.",
             cost_usd=float(state.get("cost_usd", 0.0)),
             payload={"proposal_id": updated["proposal_id"], "status": updated["status"]},
         )
@@ -1029,6 +1062,7 @@ class RCAAgentOrchestrator:
         """Run a bounded LangGraph investigation for an incoming incident alert."""
         self._ledgers[alert.incident_id] = ToolEvidenceLedger()
         self._event_buffers[alert.incident_id] = []
+        self._hitl_pause_emitted.discard(alert.incident_id)
 
         initial_state: AgentGraphState = {
             "incident_id": alert.incident_id,
@@ -1050,7 +1084,11 @@ class RCAAgentOrchestrator:
             "budget_exhausted": False,
         }
         config = {"configurable": {"thread_id": alert.incident_id}}
-        final_state = cast(dict[str, Any], self._compiled.invoke(initial_state, config=config))
+        with _TRACER.start_as_current_span("agent.investigate") as root_span:
+            root_span.set_attribute("incident.id", alert.incident_id)
+            root_span.set_attribute("case.id", alert.case_id)
+            root_span.set_attribute("system", alert.system)
+            final_state = cast(dict[str, Any], self._compiled.invoke(initial_state, config=config))
         return self._build_outcome(alert.incident_id, final_state)
 
     def resume_proposal(

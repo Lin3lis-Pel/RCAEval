@@ -15,6 +15,7 @@ import psycopg
 from packages.common.schemas import CloudEventAlert, IncidentAlertData
 from services.api.schemas import (
     AuditEntry,
+    IncidentStatus,
     KBDraftStatus,
     KBStagingDraft,
     ProposalStatus,
@@ -22,13 +23,32 @@ from services.api.schemas import (
     RemediationProposal,
 )
 
+_INCIDENT_COLS = (
+    "incident_id, case_id, system, status, severity, "
+    "detected_at, affected_services, trigger_signals, cloudevent, created_at"
+)
+_PROPOSAL_COLS = (
+    "proposal_id, incident_id, report_id, case_id, system, "
+    "action_type, target_service, parameters, risk_tier, status, "
+    "citations_verified, policy_checks, dry_run_summary, rollback_plan, "
+    "rationale, decided_by, decision_note, created_at, decided_at"
+)
+_DRAFT_COLS = (
+    "draft_id, incident_id, report_id, case_id, system, "
+    "root_cause_service, fault_category, title, summary, "
+    "remediation_steps, citations_verified, status, "
+    "reviewed_by, review_note, created_at, reviewed_at"
+)
+
 
 class AgentRepository(Protocol):
     """Persistence contract separating FastAPI/agent state from PostgreSQL connections."""
 
-    def upsert_incident(self, alert: IncidentAlertData, *, status: str = "OPEN") -> None: ...
+    def upsert_incident(
+        self, alert: IncidentAlertData, *, status: IncidentStatus = IncidentStatus.OPEN
+    ) -> None: ...
 
-    def update_incident_status(self, incident_id: str, status: str) -> None: ...
+    def update_incident_status(self, incident_id: str, status: IncidentStatus) -> None: ...
 
     def get_incident(self, incident_id: str) -> dict[str, Any] | None: ...
 
@@ -99,16 +119,19 @@ class InMemoryAgentRepository:
         self._kb_drafts: dict[str, KBStagingDraft] = {}
         self._audits: list[AuditEntry] = []
 
-    def upsert_incident(self, alert: IncidentAlertData, *, status: str = "OPEN") -> None:
+    def upsert_incident(
+        self, alert: IncidentAlertData, *, status: IncidentStatus = IncidentStatus.OPEN
+    ) -> None:
         existing = self._incidents.get(alert.incident_id)
         if existing is not None:
+            existing["status"] = status.value
             return
         cloudevent = CloudEventAlert(data=alert).model_dump(mode="json")
         self._incidents[alert.incident_id] = {
             "incident_id": alert.incident_id,
             "case_id": alert.case_id,
             "system": alert.system,
-            "status": status,
+            "status": status.value,
             "severity": alert.severity,
             "detected_at": alert.detected_at.isoformat(),
             "affected_services": list(alert.affected_services),
@@ -117,9 +140,9 @@ class InMemoryAgentRepository:
             "created_at": datetime.now(UTC).isoformat(),
         }
 
-    def update_incident_status(self, incident_id: str, status: str) -> None:
+    def update_incident_status(self, incident_id: str, status: IncidentStatus) -> None:
         if incident_id in self._incidents:
-            self._incidents[incident_id]["status"] = status
+            self._incidents[incident_id]["status"] = status.value
 
     def get_incident(self, incident_id: str) -> dict[str, Any] | None:
         row = self._incidents.get(incident_id)
@@ -252,51 +275,8 @@ class PostgresAgentRepository:
     def _connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self._dsn, connect_timeout=self._connect_timeout)
 
-    def upsert_incident(self, alert: IncidentAlertData, *, status: str = "OPEN") -> None:
-        cloudevent_json = json.dumps(CloudEventAlert(data=alert).model_dump(mode="json"))
-        sql = """
-        INSERT INTO incidents (
-            incident_id, case_id, system, status, severity,
-            detected_at, affected_services, trigger_signals, cloudevent
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-        ON CONFLICT (incident_id) DO NOTHING
-        """
-        with self._connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                sql,
-                (
-                    alert.incident_id,
-                    alert.case_id,
-                    alert.system,
-                    status,
-                    alert.severity,
-                    alert.detected_at,
-                    list(alert.affected_services),
-                    list(alert.trigger_signals),
-                    cloudevent_json,
-                ),
-            )
-
-    def update_incident_status(self, incident_id: str, status: str) -> None:
-        with self._connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                "UPDATE incidents SET status = %s WHERE incident_id = %s",
-                (status, incident_id),
-            )
-
-    def get_incident(self, incident_id: str) -> dict[str, Any] | None:
-        sql = """
-        SELECT incident_id, case_id, system, status, severity,
-               detected_at, affected_services, trigger_signals, cloudevent, created_at
-        FROM incidents
-        WHERE incident_id = %s
-        """
-        with self._connect() as conn, conn.cursor() as cur:
-            cur.execute(sql, (incident_id,))
-            row = cur.fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _row_to_incident(row: tuple[Any, ...]) -> dict[str, Any]:
         return {
             "incident_id": row[0],
             "case_id": row[1],
@@ -310,32 +290,54 @@ class PostgresAgentRepository:
             "created_at": row[9].isoformat() if hasattr(row[9], "isoformat") else str(row[9]),
         }
 
-    def list_incidents(self, *, limit: int = 50) -> list[dict[str, Any]]:
+    def upsert_incident(
+        self, alert: IncidentAlertData, *, status: IncidentStatus = IncidentStatus.OPEN
+    ) -> None:
+        cloudevent_json = json.dumps(CloudEventAlert(data=alert).model_dump(mode="json"))
         sql = """
-        SELECT incident_id, case_id, system, status, severity,
-               detected_at, affected_services, trigger_signals, cloudevent, created_at
-        FROM incidents
-        ORDER BY created_at DESC
-        LIMIT %s
+        INSERT INTO incidents (
+            incident_id, case_id, system, status, severity,
+            detected_at, affected_services, trigger_signals, cloudevent
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+        ON CONFLICT (incident_id) DO UPDATE SET status = EXCLUDED.status
         """
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                sql,
+                (
+                    alert.incident_id,
+                    alert.case_id,
+                    alert.system,
+                    status.value,
+                    alert.severity,
+                    alert.detected_at,
+                    list(alert.affected_services),
+                    list(alert.trigger_signals),
+                    cloudevent_json,
+                ),
+            )
+
+    def update_incident_status(self, incident_id: str, status: IncidentStatus) -> None:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE incidents SET status = %s WHERE incident_id = %s",
+                (status.value, incident_id),
+            )
+
+    def get_incident(self, incident_id: str) -> dict[str, Any] | None:
+        sql = f"SELECT {_INCIDENT_COLS} FROM incidents WHERE incident_id = %s"
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(sql, (incident_id,))
+            row = cur.fetchone()
+        return self._row_to_incident(row) if row is not None else None
+
+    def list_incidents(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        sql = f"SELECT {_INCIDENT_COLS} FROM incidents ORDER BY created_at DESC LIMIT %s"
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(sql, (limit,))
             rows = cur.fetchall()
-        return [
-            {
-                "incident_id": r[0],
-                "case_id": r[1],
-                "system": r[2],
-                "status": r[3],
-                "severity": r[4],
-                "detected_at": r[5].isoformat() if hasattr(r[5], "isoformat") else str(r[5]),
-                "affected_services": list(r[6] or []),
-                "trigger_signals": list(r[7] or []),
-                "cloudevent": r[8],
-                "created_at": r[9].isoformat() if hasattr(r[9], "isoformat") else str(r[9]),
-            }
-            for r in rows
-        ]
+        return [self._row_to_incident(r) for r in rows]
 
     def save_report(self, report: RCAReport) -> None:
         sql = """
@@ -439,7 +441,7 @@ class PostgresAgentRepository:
                     proposal.report_id,
                     proposal.case_id,
                     proposal.system,
-                    proposal.action_type.value,
+                    proposal.action_type,
                     proposal.target_service,
                     json.dumps(payload["parameters"]),
                     proposal.risk_tier.value,
@@ -457,14 +459,7 @@ class PostgresAgentRepository:
             )
 
     def get_proposal(self, proposal_id: str) -> RemediationProposal | None:
-        sql = """
-        SELECT proposal_id, incident_id, report_id, case_id, system,
-               action_type, target_service, parameters, risk_tier, status,
-               citations_verified, policy_checks, dry_run_summary, rollback_plan,
-               rationale, decided_by, decision_note, created_at, decided_at
-        FROM remediation_proposals
-        WHERE proposal_id = %s
-        """
+        sql = f"SELECT {_PROPOSAL_COLS} FROM remediation_proposals WHERE proposal_id = %s"
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(sql, (proposal_id,))
             row = cur.fetchone()
@@ -486,16 +481,10 @@ class PostgresAgentRepository:
             clauses.append("status = %s")
             params.append(status.value)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"""
-        SELECT proposal_id, incident_id, report_id, case_id, system,
-               action_type, target_service, parameters, risk_tier, status,
-               citations_verified, policy_checks, dry_run_summary, rollback_plan,
-               rationale, decided_by, decision_note, created_at, decided_at
-        FROM remediation_proposals
-        {where_sql}
-        ORDER BY created_at DESC
-        LIMIT %s
-        """
+        sql = (
+            f"SELECT {_PROPOSAL_COLS} FROM remediation_proposals "
+            f"{where_sql} ORDER BY created_at DESC LIMIT %s"
+        )
         params.append(limit)
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(sql, params)
@@ -505,16 +494,10 @@ class PostgresAgentRepository:
     def list_recent_proposals_for_target(
         self, system: str, target_service: str, *, limit: int = 20
     ) -> list[RemediationProposal]:
-        sql = """
-        SELECT proposal_id, incident_id, report_id, case_id, system,
-               action_type, target_service, parameters, risk_tier, status,
-               citations_verified, policy_checks, dry_run_summary, rollback_plan,
-               rationale, decided_by, decision_note, created_at, decided_at
-        FROM remediation_proposals
-        WHERE system = %s AND target_service = %s
-        ORDER BY created_at DESC
-        LIMIT %s
-        """
+        sql = (
+            f"SELECT {_PROPOSAL_COLS} FROM remediation_proposals "
+            "WHERE system = %s AND target_service = %s ORDER BY created_at DESC LIMIT %s"
+        )
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(sql, (system, target_service, limit))
             rows = cur.fetchall()
@@ -529,15 +512,11 @@ class PostgresAgentRepository:
         decision_note: str,
     ) -> RemediationProposal | None:
         now = datetime.now(UTC)
-        sql = """
-        UPDATE remediation_proposals
-        SET status = %s, decided_by = %s, decision_note = %s, decided_at = %s
-        WHERE proposal_id = %s
-        RETURNING proposal_id, incident_id, report_id, case_id, system,
-                  action_type, target_service, parameters, risk_tier, status,
-                  citations_verified, policy_checks, dry_run_summary, rollback_plan,
-                  rationale, decided_by, decision_note, created_at, decided_at
-        """
+        sql = (
+            "UPDATE remediation_proposals "
+            "SET status = %s, decided_by = %s, decision_note = %s, decided_at = %s "
+            f"WHERE proposal_id = %s RETURNING {_PROPOSAL_COLS}"
+        )
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(sql, (status.value, decided_by, decision_note, now, proposal_id))
             row = cur.fetchone()
@@ -610,14 +589,7 @@ class PostgresAgentRepository:
             )
 
     def get_kb_draft(self, draft_id: str) -> KBStagingDraft | None:
-        sql = """
-        SELECT draft_id, incident_id, report_id, case_id, system,
-               root_cause_service, fault_category, title, summary,
-               remediation_steps, citations_verified, status,
-               reviewed_by, review_note, created_at, reviewed_at
-        FROM kb_staging_drafts
-        WHERE draft_id = %s
-        """
+        sql = f"SELECT {_DRAFT_COLS} FROM kb_staging_drafts WHERE draft_id = %s"
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(sql, (draft_id,))
             row = cur.fetchone()
@@ -639,16 +611,10 @@ class PostgresAgentRepository:
             clauses.append("status = %s")
             params.append(status.value)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"""
-        SELECT draft_id, incident_id, report_id, case_id, system,
-               root_cause_service, fault_category, title, summary,
-               remediation_steps, citations_verified, status,
-               reviewed_by, review_note, created_at, reviewed_at
-        FROM kb_staging_drafts
-        {where_sql}
-        ORDER BY created_at DESC
-        LIMIT %s
-        """
+        sql = (
+            f"SELECT {_DRAFT_COLS} FROM kb_staging_drafts "
+            f"{where_sql} ORDER BY created_at DESC LIMIT %s"
+        )
         params.append(limit)
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(sql, params)
@@ -664,15 +630,11 @@ class PostgresAgentRepository:
         review_note: str,
     ) -> KBStagingDraft | None:
         now = datetime.now(UTC)
-        sql = """
-        UPDATE kb_staging_drafts
-        SET status = %s, reviewed_by = %s, review_note = %s, reviewed_at = %s
-        WHERE draft_id = %s
-        RETURNING draft_id, incident_id, report_id, case_id, system,
-                  root_cause_service, fault_category, title, summary,
-                  remediation_steps, citations_verified, status,
-                  reviewed_by, review_note, created_at, reviewed_at
-        """
+        sql = (
+            "UPDATE kb_staging_drafts "
+            "SET status = %s, reviewed_by = %s, review_note = %s, reviewed_at = %s "
+            f"WHERE draft_id = %s RETURNING {_DRAFT_COLS}"
+        )
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(sql, (status.value, reviewed_by, review_note, now, draft_id))
             row = cur.fetchone()

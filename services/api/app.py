@@ -1,8 +1,9 @@
-"""FastAPI backend exposing REST incident/sandbox endpoints, SSE live streams, and Prometheus metrics."""
+"""FastAPI backend exposing REST incident/sandbox endpoints, live SSE streams, and Prometheus metrics."""
 
 from __future__ import annotations
 
 import json
+import queue
 import threading
 from collections.abc import Iterator
 from typing import Any, Literal
@@ -17,7 +18,10 @@ from packages.gateway.client import GatewayConfig, OpenRouterGateway
 from services.api.agent.graph import InvestigationOutcome, RCAAgentOrchestrator
 from services.api.repository import AgentRepository, PostgresAgentRepository
 from services.api.schemas import (
+    DECISION_TO_PROPOSAL_STATUS,
+    VALID_PROPOSAL_TRANSITIONS,
     AuditEntry,
+    IncidentStatus,
     InvestigateRequest,
     InvestigationEvent,
     KBDraftDecisionRequest,
@@ -30,7 +34,7 @@ from services.mcp_server.server import build_default_toolkit
 
 
 class InvestigationCoordinator:
-    """Coordinates LangGraph runs, sandbox persistence, audit logging, and SSE event streams."""
+    """Coordinates LangGraph runs, sandbox persistence, audit logging, and live SSE fan-out."""
 
     def __init__(
         self,
@@ -42,15 +46,65 @@ class InvestigationCoordinator:
         self._orchestrator = orchestrator
         self._lock = threading.Lock()
         self._events: dict[str, list[InvestigationEvent]] = {}
+        self._subscribers: dict[str, list[queue.Queue[InvestigationEvent | None]]] = {}
+        self._running_incidents: set[str] = set()
         self._active_hitl_incidents: set[str] = set()
+        self._orchestrator.set_event_callback(self._on_agent_event)
 
-    def record_event(self, event: InvestigationEvent) -> None:
+    def _on_agent_event(self, event: InvestigationEvent) -> None:
         with self._lock:
             self._events.setdefault(event.incident_id, []).append(event)
+            for sub_q in self._subscribers.get(event.incident_id, []):
+                sub_q.put(event)
+
+    def _notify_stream_end(self, incident_id: str) -> None:
+        with self._lock:
+            self._running_incidents.discard(incident_id)
+            for sub_q in self._subscribers.get(incident_id, []):
+                sub_q.put(None)
 
     def get_events(self, incident_id: str) -> list[InvestigationEvent]:
         with self._lock:
             return list(self._events.get(incident_id, []))
+
+    def iter_sse_events(
+        self, incident_id: str, *, poll_timeout: float = 0.25
+    ) -> Iterator[InvestigationEvent]:
+        """Yield buffered events and continue streaming live events while an investigation runs."""
+        sub_q: queue.Queue[InvestigationEvent | None] = queue.Queue()
+        with self._lock:
+            snapshot = list(self._events.get(incident_id, []))
+            is_running = incident_id in self._running_incidents
+            if is_running:
+                self._subscribers.setdefault(incident_id, []).append(sub_q)
+
+        seen_seqs: set[int] = set()
+        for ev in snapshot:
+            seen_seqs.add(ev.seq)
+            yield ev
+
+        if not is_running:
+            return
+
+        try:
+            while True:
+                try:
+                    nxt = sub_q.get(timeout=poll_timeout)
+                except queue.Empty:
+                    with self._lock:
+                        if incident_id not in self._running_incidents:
+                            break
+                    continue
+                if nxt is None:
+                    break
+                if nxt.seq not in seen_seqs:
+                    seen_seqs.add(nxt.seq)
+                    yield nxt
+        finally:
+            with self._lock:
+                subs = self._subscribers.get(incident_id)
+                if subs and sub_q in subs:
+                    subs.remove(sub_q)
 
     def run_investigation(
         self,
@@ -59,10 +113,15 @@ class InvestigationCoordinator:
         auto_dry_run: bool = False,
     ) -> InvestigationOutcome:
         """Persist incident, run LangGraph RCA, save sandbox outputs, and append audit trail."""
-        self._repo.upsert_incident(alert, status="INVESTIGATING")
-        outcome = self._orchestrator.investigate(alert, auto_dry_run=auto_dry_run)
+        self._repo.upsert_incident(alert, status=IncidentStatus.INVESTIGATING)
         with self._lock:
-            self._events[alert.incident_id] = list(outcome.events)
+            self._events[alert.incident_id] = []
+            self._running_incidents.add(alert.incident_id)
+
+        try:
+            outcome = self._orchestrator.investigate(alert, auto_dry_run=auto_dry_run)
+        finally:
+            self._notify_stream_end(alert.incident_id)
 
         self._repo.save_report(outcome.report)
         if outcome.proposal is not None:
@@ -75,7 +134,7 @@ class InvestigationCoordinator:
                     actor="aegis-agent",
                     outcome=outcome.proposal.status.value,
                     details={
-                        "action_type": outcome.proposal.action_type.value,
+                        "action_type": outcome.proposal.action_type,
                         "target_service": outcome.proposal.target_service,
                         "citations_verified": outcome.proposal.citations_verified,
                     },
@@ -100,8 +159,22 @@ class InvestigationCoordinator:
                     },
                 )
             )
+        else:
+            self._repo.append_audit(
+                AuditEntry(
+                    incident_id=alert.incident_id,
+                    event_type="kb_draft_blocked",
+                    actor="aegis-agent",
+                    outcome="blocked",
+                    details={"reason": "citations_unverified"},
+                )
+            )
 
-        new_status = "AWAITING_APPROVAL" if outcome.awaiting_approval else "DIAGNOSED"
+        new_status = (
+            IncidentStatus.AWAITING_APPROVAL
+            if outcome.awaiting_approval
+            else IncidentStatus.DIAGNOSED
+        )
         self._repo.update_incident_status(alert.incident_id, new_status)
         return outcome
 
@@ -113,7 +186,7 @@ class InvestigationCoordinator:
         actor: str,
         note: str = "",
     ) -> dict[str, Any]:
-        """Apply an SRE approve/reject/rollback decision, resuming LangGraph HITL if active."""
+        """Apply a validated SRE approve/reject/rollback decision, resuming LangGraph HITL if active."""
         existing = self._repo.get_proposal(proposal_id)
         if existing is None:
             raise KeyError(f"Proposal not found: {proposal_id}")
@@ -121,20 +194,21 @@ class InvestigationCoordinator:
             raise ValueError(
                 f"Proposal '{proposal_id}' was blocked by policy guardrails and cannot be executed"
             )
+        allowed_decisions = VALID_PROPOSAL_TRANSITIONS.get(existing.status, frozenset())
+        if decision not in allowed_decisions:
+            raise ValueError(
+                f"Invalid transition: cannot '{decision}' proposal '{proposal_id}' "
+                f"from status '{existing.status.value}'"
+            )
 
-        status_map = {
-            "approve": ProposalStatus.APPROVED_EXECUTED,
-            "reject": ProposalStatus.REJECTED,
-            "rollback": ProposalStatus.ROLLED_BACK,
-        }
-        target_status = status_map[decision]
+        target_status = DECISION_TO_PROPOSAL_STATUS[decision]
 
         resumed_hitl = False
         with self._lock:
             is_active = existing.incident_id in self._active_hitl_incidents
 
         if is_active:
-            outcome = self._orchestrator.resume_proposal(
+            self._orchestrator.resume_proposal(
                 incident_id=existing.incident_id,
                 decision=decision,
                 actor=actor,
@@ -142,7 +216,6 @@ class InvestigationCoordinator:
             )
             with self._lock:
                 self._active_hitl_incidents.discard(existing.incident_id)
-                self._events[existing.incident_id] = list(outcome.events)
             resumed_hitl = True
 
         updated = self._repo.update_proposal_decision(
@@ -164,9 +237,13 @@ class InvestigationCoordinator:
             )
         )
         incident_status = (
-            "MITIGATED"
+            IncidentStatus.MITIGATED
             if target_status == ProposalStatus.APPROVED_EXECUTED
-            else ("ROLLED_BACK" if target_status == ProposalStatus.ROLLED_BACK else "DIAGNOSED")
+            else (
+                IncidentStatus.ROLLED_BACK
+                if target_status == ProposalStatus.ROLLED_BACK
+                else IncidentStatus.DIAGNOSED
+            )
         )
         self._repo.update_incident_status(existing.incident_id, incident_status)
         return {
@@ -291,12 +368,11 @@ def create_app(
 
     @app.get("/incidents/{incident_id}/stream")
     def stream_incident_events(incident_id: str) -> StreamingResponse:
-        events = coordinator.get_events(incident_id)
-        if not events and repository.get_incident(incident_id) is None:
+        if not coordinator.get_events(incident_id) and repository.get_incident(incident_id) is None:
             raise HTTPException(status_code=404, detail=f"Incident not found: {incident_id}")
 
         def _event_generator() -> Iterator[str]:
-            for event in events:
+            for event in coordinator.iter_sse_events(incident_id):
                 yield format_sse_frame(event)
 
         return StreamingResponse(_event_generator(), media_type="text/event-stream")

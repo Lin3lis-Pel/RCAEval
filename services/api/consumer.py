@@ -47,34 +47,40 @@ class AlertConsumerService:
             logger.info("alert_duplicate_skipped", incident_id=alert.incident_id)
             return None
 
-        self._seen_incidents.add(alert.incident_id)
         logger.info(
             "alert_investigation_started",
             incident_id=alert.incident_id,
             case_id=alert.case_id,
             system=alert.system,
         )
-        return self._run_investigation(alert)
+        # Mark seen only after investigation completes so transient failures remain retryable.
+        outcome = self._run_investigation(alert)
+        self._seen_incidents.add(alert.incident_id)
+        return outcome
 
     def poll_once(
         self, consumer: Any, *, timeout_seconds: float = 1.0
     ) -> InvestigationOutcome | None:
-        """Poll a single message from a confluent-kafka Consumer and dispatch it if valid."""
+        """Poll one message from a confluent-kafka Consumer and commit offset only after success."""
         msg = consumer.poll(timeout_seconds)
         if msg is None or msg.error():
             return None
         value = msg.value()
         if not value:
             return None
-        return self.handle_cloudevent_bytes(value)
+        outcome = self.handle_cloudevent_bytes(value)
+        if hasattr(consumer, "commit"):
+            consumer.commit(message=msg, asynchronous=False)
+        return outcome
 
     def _run_loop(self) -> None:
         consumer = Consumer(
             {
                 "bootstrap.servers": self._bootstrap_servers,
                 "group.id": self._group_id,
-                "auto.offset.reset": "latest",
-                "enable.auto.commit": True,
+                "auto.offset.reset": "earliest",
+                "enable.auto.commit": False,
+                "max.poll.interval.ms": 600_000,
             }
         )
         consumer.subscribe([self._topic])

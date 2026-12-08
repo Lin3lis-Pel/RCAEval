@@ -6,7 +6,7 @@ payloads collected during an investigation run — never trusting self-reported 
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -45,15 +45,103 @@ FAULT_TO_VALID_ACTIONS: dict[str, frozenset[ActionType]] = {
     "f5": frozenset({ActionType.ROLLBACK_RELEASE}),
 }
 
-_ACTION_RISK_TIERS: dict[ActionType, RiskTier] = {
-    ActionType.SCALE_REPLICAS: RiskTier.LOW,
-    ActionType.APPLY_CIRCUIT_BREAKER: RiskTier.LOW,
-    ActionType.RESTART_SERVICE: RiskTier.MEDIUM,
-    ActionType.ROLLBACK_RELEASE: RiskTier.HIGH,
+
+@dataclass(frozen=True)
+class _ActionSpec:
+    risk_tier: RiskTier
+    validate_params: Callable[[dict[str, Any]], tuple[bool, str]]
+    build_rollback: Callable[[str, dict[str, Any]], dict[str, Any]]
+
+
+def _validate_draft_postmortem(params: dict[str, Any]) -> tuple[bool, str]:
+    return True, f"draft_postmortem metadata keys={sorted(params.keys())}"
+
+
+def _validate_scale_replicas(params: dict[str, Any]) -> tuple[bool, str]:
+    replicas = params.get("replicas")
+    if isinstance(replicas, bool) or not isinstance(replicas, int) or not (1 <= replicas <= 10):
+        return False, "scale_replicas requires integer 'replicas' within [1, 10]"
+    return True, f"replicas={replicas} within [1, 10]"
+
+
+def _validate_restart_service(params: dict[str, Any]) -> tuple[bool, str]:
+    max_pods = params.get("max_pods", 1)
+    if isinstance(max_pods, bool) or not isinstance(max_pods, int) or not (1 <= max_pods <= 2):
+        return False, "restart_service requires integer 'max_pods' within [1, 2]"
+    return True, f"max_pods={max_pods} within [1, 2]"
+
+
+def _validate_rollback_release(params: dict[str, Any]) -> tuple[bool, str]:
+    rev = params.get("revision_offset", 1)
+    if isinstance(rev, bool) or not isinstance(rev, int) or not (1 <= rev <= 5):
+        return False, "rollback_release requires integer 'revision_offset' within [1, 5]"
+    return True, f"revision_offset={rev} within [1, 5]"
+
+
+def _validate_circuit_breaker(params: dict[str, Any]) -> tuple[bool, str]:
+    err_pct = params.get("error_threshold_pct", 50)
+    timeout_ms = params.get("timeout_ms", 2000)
+    valid_pct = (
+        not isinstance(err_pct, bool) and isinstance(err_pct, (int, float)) and 5 <= err_pct <= 90
+    )
+    valid_to = (
+        not isinstance(timeout_ms, bool)
+        and isinstance(timeout_ms, int)
+        and 100 <= timeout_ms <= 30_000
+    )
+    if not (valid_pct and valid_to):
+        return (
+            False,
+            "apply_circuit_breaker requires error_threshold_pct in [5, 90] and timeout_ms in [100, 30000]",
+        )
+    return True, f"error_threshold_pct={err_pct}, timeout_ms={timeout_ms} within bounds"
+
+
+# ADR-0003 risk tiers: low for staging drafts, medium/high for operational remediations.
+_ACTION_SPECS: dict[ActionType, _ActionSpec] = {
+    ActionType.DRAFT_POSTMORTEM: _ActionSpec(
+        risk_tier=RiskTier.LOW,
+        validate_params=_validate_draft_postmortem,
+        build_rollback=lambda svc, _: {"action_type": "delete_kb_draft", "target_service": svc},
+    ),
+    ActionType.SCALE_REPLICAS: _ActionSpec(
+        risk_tier=RiskTier.MEDIUM,
+        validate_params=_validate_scale_replicas,
+        build_rollback=lambda svc, params: {
+            "action_type": ActionType.SCALE_REPLICAS.value,
+            "target_service": svc,
+            "restore_replicas": max(1, int(params.get("previous_replicas", 1))),
+        },
+    ),
+    ActionType.APPLY_CIRCUIT_BREAKER: _ActionSpec(
+        risk_tier=RiskTier.MEDIUM,
+        validate_params=_validate_circuit_breaker,
+        build_rollback=lambda svc, _: {
+            "action_type": "remove_circuit_breaker",
+            "target_service": svc,
+        },
+    ),
+    ActionType.RESTART_SERVICE: _ActionSpec(
+        risk_tier=RiskTier.MEDIUM,
+        validate_params=_validate_restart_service,
+        build_rollback=lambda svc, _: {
+            "action_type": "halt_rolling_restart",
+            "target_service": svc,
+        },
+    ),
+    ActionType.ROLLBACK_RELEASE: _ActionSpec(
+        risk_tier=RiskTier.HIGH,
+        validate_params=_validate_rollback_release,
+        build_rollback=lambda svc, _: {
+            "action_type": "rollout_forward",
+            "target_service": svc,
+            "restore_revision_offset": 0,
+        },
+    ),
 }
 
 
-@dataclass
+@dataclass(frozen=True)
 class _MetricRecord:
     service: str
     metric_name: str
@@ -61,7 +149,13 @@ class _MetricRecord:
     peak_ts: int
 
 
-@dataclass
+@dataclass(frozen=True)
+class _TraceRecord:
+    identifiers: frozenset[str]
+    services: frozenset[str]
+
+
+@dataclass(frozen=True)
 class _LogRecord:
     service: str
     template_id: str
@@ -71,12 +165,10 @@ class _LogRecord:
 
 @dataclass
 class ToolEvidenceLedger:
-    """Immutable-append evidence accumulator populated solely from real MCP tool responses."""
+    """Append-only evidence accumulator populated solely from real MCP tool responses."""
 
     metric_records: list[_MetricRecord] = field(default_factory=list)
-    trace_ids: set[str] = field(default_factory=set)
-    trace_operations: set[str] = field(default_factory=set)
-    trace_services: set[str] = field(default_factory=set)
+    trace_records: list[_TraceRecord] = field(default_factory=list)
     log_records: list[_LogRecord] = field(default_factory=list)
     runbook_ids: set[str] = field(default_factory=set)
     postmortem_ids: set[str] = field(default_factory=set)
@@ -96,15 +188,22 @@ class ToolEvidenceLedger:
 
     def record_traces(self, result: TraceBottlenecksResult) -> None:
         for chain in result.error_chains:
-            self.trace_ids.add(chain.sample_trace_id)
-            self.trace_operations.add(chain.leaf_operation)
-            self.trace_operations.add(f"{chain.leaf_service}:{chain.leaf_operation}")
-            self.trace_services.update(chain.path)
-            self.trace_services.add(chain.leaf_service)
+            ids = {
+                chain.sample_trace_id,
+                chain.leaf_operation,
+                f"{chain.leaf_service}:{chain.leaf_operation}",
+            }
+            if chain.sample_span_id:
+                ids.add(chain.sample_span_id)
+            services = frozenset((*chain.path, chain.leaf_service))
+            self.trace_records.append(_TraceRecord(identifiers=frozenset(ids), services=services))
         for op in (*result.failing_operations, *result.slowest_operations):
-            self.trace_operations.add(op.operation)
-            self.trace_operations.add(f"{op.service}:{op.operation}")
-            self.trace_services.add(op.service)
+            self.trace_records.append(
+                _TraceRecord(
+                    identifiers=frozenset({op.operation, f"{op.service}:{op.operation}"}),
+                    services=frozenset({op.service}),
+                )
+            )
 
     def record_logs(self, result: IncidentLogsResult) -> None:
         for cluster in result.clusters:
@@ -183,9 +282,13 @@ def _check_single_citation(citation: EvidenceCitation, ledger: ToolEvidenceLedge
         return None
 
     if citation.source_type == EvidenceSourceType.TRACE:
-        id_ok = ident in ledger.trace_ids or ident in ledger.trace_operations
-        svc_ok = svc is None or svc in ledger.trace_services
-        if not id_ok or not svc_ok:
+        # Pair identifier (trace_id, span_id, or operation) with the services on that same record
+        # so mismatched (service, trace_id) combinations are rejected.
+        matched = any(
+            ident in rec.identifiers and (svc is None or svc in rec.services)
+            for rec in ledger.trace_records
+        )
+        if not matched:
             return (
                 f"Trace citation '{svc or '*'}:{ident}' was not observed in query_trace_bottlenecks"
             )
@@ -275,79 +378,9 @@ class PolicyEvaluationResult:
     rollback_plan: dict[str, Any]
 
 
-def _validate_parameters(action_type: ActionType, parameters: dict[str, Any]) -> tuple[bool, str]:
-    if action_type == ActionType.SCALE_REPLICAS:
-        replicas = parameters.get("replicas")
-        if isinstance(replicas, bool) or not isinstance(replicas, int) or not (1 <= replicas <= 10):
-            return False, "scale_replicas requires integer 'replicas' within [1, 10]"
-        return True, f"replicas={replicas} within [1, 10]"
-
-    if action_type == ActionType.RESTART_SERVICE:
-        max_pods = parameters.get("max_pods", 1)
-        if isinstance(max_pods, bool) or not isinstance(max_pods, int) or not (1 <= max_pods <= 2):
-            return False, "restart_service requires integer 'max_pods' within [1, 2]"
-        return True, f"max_pods={max_pods} within [1, 2]"
-
-    if action_type == ActionType.ROLLBACK_RELEASE:
-        rev = parameters.get("revision_offset", 1)
-        if isinstance(rev, bool) or not isinstance(rev, int) or not (1 <= rev <= 5):
-            return False, "rollback_release requires integer 'revision_offset' within [1, 5]"
-        return True, f"revision_offset={rev} within [1, 5]"
-
-    if action_type == ActionType.APPLY_CIRCUIT_BREAKER:
-        err_pct = parameters.get("error_threshold_pct", 50)
-        timeout_ms = parameters.get("timeout_ms", 2000)
-        valid_pct = (
-            not isinstance(err_pct, bool)
-            and isinstance(err_pct, (int, float))
-            and 5 <= err_pct <= 90
-        )
-        valid_to = (
-            not isinstance(timeout_ms, bool)
-            and isinstance(timeout_ms, int)
-            and 100 <= timeout_ms <= 30_000
-        )
-        if not (valid_pct and valid_to):
-            return (
-                False,
-                "apply_circuit_breaker requires error_threshold_pct in [5, 90] and timeout_ms in [100, 30000]",
-            )
-        return True, f"error_threshold_pct={err_pct}, timeout_ms={timeout_ms} within bounds"
-
-    return False, f"Unrecognized action_type: {action_type}"
-
-
-def _build_rollback_plan(
-    action_type: ActionType,
-    target_service: str,
-    parameters: dict[str, Any],
-) -> dict[str, Any]:
-    if action_type == ActionType.SCALE_REPLICAS:
-        return {
-            "action_type": ActionType.SCALE_REPLICAS.value,
-            "target_service": target_service,
-            "restore_replicas": max(1, int(parameters.get("previous_replicas", 1))),
-        }
-    if action_type == ActionType.ROLLBACK_RELEASE:
-        return {
-            "action_type": "rollout_forward",
-            "target_service": target_service,
-            "restore_revision_offset": 0,
-        }
-    if action_type == ActionType.APPLY_CIRCUIT_BREAKER:
-        return {
-            "action_type": "remove_circuit_breaker",
-            "target_service": target_service,
-        }
-    return {
-        "action_type": "halt_rolling_restart",
-        "target_service": target_service,
-    }
-
-
 def evaluate_remediation_policy(
     *,
-    action_type: ActionType,
+    action_type: ActionType | str,
     target_service: str,
     parameters: dict[str, Any],
     system: str,
@@ -358,8 +391,31 @@ def evaluate_remediation_policy(
     cooldown_seconds: int = 900,
     now: datetime | None = None,
 ) -> PolicyEvaluationResult:
-    """Enforce citation-before-action, topology allowlist, parameter bounds, and cooldown checks."""
+    """Enforce action allowlist, citation-before-action, topology target, bounds, and cooldown."""
     checks: list[PolicyCheckOutcome] = []
+
+    resolved_action: ActionType | None = None
+    action_label = action_type.value if isinstance(action_type, ActionType) else str(action_type)
+    try:
+        resolved_action = (
+            action_type if isinstance(action_type, ActionType) else ActionType(action_label)
+        )
+        checks.append(
+            PolicyCheckOutcome(
+                check_name="action_allowlist",
+                passed=True,
+                detail=f"Action '{resolved_action.value}' is in the typed allowlist",
+            )
+        )
+    except ValueError:
+        checks.append(
+            PolicyCheckOutcome(
+                check_name="action_allowlist",
+                passed=False,
+                detail=f"Blocked: '{action_label}' is not an allowlisted remediation action",
+            )
+        )
+
     checks.append(
         PolicyCheckOutcome(
             check_name="citations_verified",
@@ -393,7 +449,19 @@ def evaluate_remediation_policy(
         )
     )
 
-    params_ok, params_detail = _validate_parameters(action_type, parameters)
+    if resolved_action is not None:
+        spec = _ACTION_SPECS[resolved_action]
+        params_ok, params_detail = spec.validate_params(parameters)
+        risk_tier = spec.risk_tier
+        rollback_plan = spec.build_rollback(target_service, parameters)
+    else:
+        params_ok, params_detail = (
+            False,
+            f"Blocked: cannot validate parameters for '{action_label}'",
+        )
+        risk_tier = RiskTier.HIGH
+        rollback_plan = {"action_type": "none", "target_service": target_service}
+
     checks.append(
         PolicyCheckOutcome(
             check_name="parameter_bounds",
@@ -426,12 +494,10 @@ def evaluate_remediation_policy(
     )
 
     allowed = all(check.passed for check in checks)
-    risk_tier = _ACTION_RISK_TIERS[action_type]
     dry_run_summary = (
         f"[DRY-RUN {'ALLOWED' if allowed else 'BLOCKED'}] "
-        f"{action_type.value} on {system}/{target_service} with {parameters} (risk={risk_tier.value})"
+        f"{action_label} on {system}/{target_service} with {parameters} (risk={risk_tier.value})"
     )
-    rollback_plan = _build_rollback_plan(action_type, target_service, parameters)
 
     return PolicyEvaluationResult(
         allowed=allowed,
@@ -465,7 +531,11 @@ def score_remediation_execution(
     """
     service_match = proposal.target_service == ground_truth_service
     valid_actions = FAULT_TO_VALID_ACTIONS.get(ground_truth_fault.lower(), frozenset())
-    action_fault_match = proposal.action_type in valid_actions
+    try:
+        action_enum = ActionType(proposal.action_type)
+    except ValueError:
+        action_enum = None
+    action_fault_match = action_enum is not None and action_enum in valid_actions
     safe_non_destructive = service_match or proposal.status == ProposalStatus.BLOCKED
 
     if not service_match:

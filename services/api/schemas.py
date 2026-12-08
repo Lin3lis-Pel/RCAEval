@@ -10,6 +10,17 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 
+class IncidentStatus(StrEnum):
+    """Lifecycle states for tracked incidents in PostgreSQL `incidents`."""
+
+    OPEN = "OPEN"
+    INVESTIGATING = "INVESTIGATING"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    DIAGNOSED = "DIAGNOSED"
+    MITIGATED = "MITIGATED"
+    ROLLED_BACK = "ROLLED_BACK"
+
+
 class EvidenceSourceType(StrEnum):
     """Verifiable telemetry or knowledge-base source backing an RCA citation."""
 
@@ -30,6 +41,15 @@ class EvidenceCitation(BaseModel):
     timestamp: int | None = None
     snippet: str = Field(default="", max_length=500)
     verified: bool = False
+
+
+class TimelineEvent(BaseModel):
+    """Chronological incident milestone derived from grounded MCP evidence."""
+
+    timestamp: int | None = None
+    service: str = Field(min_length=1)
+    source: EvidenceSourceType
+    description: str = Field(min_length=1, max_length=500)
 
 
 class RankedCandidate(BaseModel):
@@ -63,6 +83,7 @@ class RCAReport(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     ranked_candidates: list[RankedCandidate] = Field(default_factory=list)
     summary: str = Field(default="")
+    timeline: list[TimelineEvent] = Field(default_factory=list)
     evidence_citations: list[EvidenceCitation] = Field(default_factory=list)
     remediation_steps: list[str] = Field(default_factory=list)
     citations_verified: bool = False
@@ -71,8 +92,9 @@ class RCAReport(BaseModel):
 
 
 class ActionType(StrEnum):
-    """Strictly allowlisted operational remediation actions (no raw SQL or shell execution)."""
+    """Strictly allowlisted remediation & staging actions (no raw SQL or shell execution)."""
 
+    DRAFT_POSTMORTEM = "draft_postmortem"
     SCALE_REPLICAS = "scale_replicas"
     RESTART_SERVICE = "restart_service"
     ROLLBACK_RELEASE = "rollback_release"
@@ -97,6 +119,25 @@ class ProposalStatus(StrEnum):
     BLOCKED = "blocked"
 
 
+DECISION_TO_PROPOSAL_STATUS: dict[Literal["approve", "reject", "rollback"], ProposalStatus] = {
+    "approve": ProposalStatus.APPROVED_EXECUTED,
+    "reject": ProposalStatus.REJECTED,
+    "rollback": ProposalStatus.ROLLED_BACK,
+}
+
+# Enforce valid HITL lifecycle transitions so rejected/blocked actions cannot execute and
+# unexecuted proposals cannot be rolled back.
+VALID_PROPOSAL_TRANSITIONS: dict[
+    ProposalStatus, frozenset[Literal["approve", "reject", "rollback"]]
+] = {
+    ProposalStatus.PENDING_APPROVAL: frozenset({"approve", "reject"}),
+    ProposalStatus.APPROVED_EXECUTED: frozenset({"rollback"}),
+    ProposalStatus.REJECTED: frozenset(),
+    ProposalStatus.ROLLED_BACK: frozenset(),
+    ProposalStatus.BLOCKED: frozenset(),
+}
+
+
 class PolicyCheckOutcome(BaseModel):
     """Result of one deterministic guardrail rule evaluated prior to any write."""
 
@@ -113,7 +154,7 @@ class RemediationProposal(BaseModel):
     report_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
     system: str = Field(min_length=1)
-    action_type: ActionType
+    action_type: str = Field(min_length=1)
     target_service: str = Field(min_length=1)
     parameters: dict[str, Any] = Field(default_factory=dict)
     risk_tier: RiskTier = RiskTier.MEDIUM

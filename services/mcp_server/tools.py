@@ -179,6 +179,7 @@ class TraceErrorChain(BaseModel):
     occurrences: int
     max_leaf_duration_ms: float
     sample_trace_id: str
+    sample_span_id: str | None = None
 
 
 class TraceBottlenecksResult(BaseModel):
@@ -540,6 +541,7 @@ class _ErrorChainAccumulator:
     occurrences: int
     max_duration_ms: float
     sample_trace_id: str
+    sample_span_id: str
 
 
 @dataclass
@@ -594,7 +596,9 @@ def _build_trace_error_chains(
             key = (tuple(path), span.service_name, span.operation_name, int(span.status_code or 0))
             acc = aggregated.get(key)
             if acc is None:
-                aggregated[key] = _ErrorChainAccumulator(1, span.duration_ms, trace_id)
+                aggregated[key] = _ErrorChainAccumulator(
+                    1, span.duration_ms, trace_id, span.span_id
+                )
             else:
                 acc.occurrences += 1
                 acc.max_duration_ms = max(acc.max_duration_ms, span.duration_ms)
@@ -608,6 +612,7 @@ def _build_trace_error_chains(
             occurrences=acc.occurrences,
             max_leaf_duration_ms=round(acc.max_duration_ms, 3),
             sample_trace_id=acc.sample_trace_id,
+            sample_span_id=acc.sample_span_id,
         )
         for (path_tuple, leaf_service, leaf_op, status_code), acc in aggregated.items()
     ]

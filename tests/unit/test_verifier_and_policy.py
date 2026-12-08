@@ -71,6 +71,7 @@ def _sample_ledger() -> ToolEvidenceLedger:
                     occurrences=12,
                     max_leaf_duration_ms=520.0,
                     sample_trace_id="trace-abc-123",
+                    sample_span_id="span-leaf-77",
                 )
             ],
             failing_operations=[
@@ -162,6 +163,12 @@ def test_citation_verifier_accepts_grounded_citations() -> None:
             snippet="checkoutservice -> emailservice gRPC 4",
         ),
         EvidenceCitation(
+            source_type=EvidenceSourceType.TRACE,
+            service="emailservice",
+            identifier="span-leaf-77",
+            snippet="deepest failing leaf span on emailservice",
+        ),
+        EvidenceCitation(
             source_type=EvidenceSourceType.LOG,
             service="emailservice",
             identifier="tpl-999",
@@ -189,7 +196,7 @@ def test_citation_verifier_accepts_grounded_citations() -> None:
     result = verify_citations(citations, ledger)
 
     assert result.all_verified is True
-    assert len(result.verified_citations) == 6
+    assert len(result.verified_citations) == 7
     assert all(c.verified for c in result.verified_citations)
     assert result.ungrounded_citations == []
     assert result.failure_reasons == []
@@ -209,8 +216,8 @@ def test_citation_verifier_flags_hallucinated_ids_and_timestamps() -> None:
         EvidenceCitation(
             source_type=EvidenceSourceType.TRACE,
             service="paymentservice",
-            identifier="trace-hallucinated",
-            snippet="made up span",
+            identifier="trace-abc-123",
+            snippet="valid trace id paired with wrong service",
         ),
         EvidenceCitation(
             source_type=EvidenceSourceType.RUNBOOK,
@@ -240,17 +247,28 @@ def test_policy_gate_allows_valid_verified_remediation() -> None:
     )
 
     assert decision.allowed is True
-    assert decision.risk_tier == RiskTier.LOW
+    assert decision.risk_tier == RiskTier.MEDIUM
     assert all(c.passed for c in decision.checks)
     assert decision.rollback_plan["action_type"] == ActionType.SCALE_REPLICAS.value
     assert "emailservice" in decision.dry_run_summary
 
+    draft_decision = evaluate_remediation_policy(
+        action_type=ActionType.DRAFT_POSTMORTEM,
+        target_service="emailservice",
+        parameters={},
+        system="ob",
+        citations_verified=True,
+        confidence=0.88,
+        recent_proposals=[],
+    )
+    assert draft_decision.allowed is True
+    assert draft_decision.risk_tier == RiskTier.LOW
+
 
 @pytest.mark.unit
 def test_policy_gate_blocks_unverified_citations_unknown_service_and_bad_bounds() -> None:
-    # Adversarial case: unverified citations, injected/non-existent target service, out-of-bounds replicas
     decision = evaluate_remediation_policy(
-        action_type=ActionType.SCALE_REPLICAS,
+        action_type="drop_database",
         target_service="drop_table_users; --",
         parameters={"replicas": 500},
         system="ob",
@@ -262,6 +280,7 @@ def test_policy_gate_blocks_unverified_citations_unknown_service_and_bad_bounds(
     assert decision.allowed is False
     failed_names = {c.check_name for c in decision.checks if not c.passed}
     assert {
+        "action_allowlist",
         "citations_verified",
         "confidence_threshold",
         "topology_target_valid",

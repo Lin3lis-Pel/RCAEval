@@ -315,15 +315,19 @@ def test_langgraph_agent_investigates_pauses_at_hitl_and_resumes_approval() -> N
     assert outcome.report.fault_category == "cpu"
     assert outcome.report.citations_verified is True
     assert len(outcome.report.evidence_citations) == 3
+    assert len(outcome.report.timeline) == 3
     assert outcome.proposal is not None
     assert outcome.proposal.status == ProposalStatus.PENDING_APPROVAL
-    assert outcome.proposal.action_type == ActionType.SCALE_REPLICAS
+    assert outcome.proposal.action_type == ActionType.SCALE_REPLICAS.value
     assert outcome.kb_draft is not None
     assert outcome.kb_draft.status == KBDraftStatus.DRAFT
-    assert gateway.calls == [ModelTier.FAST, ModelTier.REASONING, ModelTier.REASONING]
-    assert any(e.stage == "approval_gate" for e in events)
+    assert "xiaomi/mimo-v2.6-flash" in outcome.report.telemetry_usage.models_used
+    assert "deepseek/deepseek-v4.1-flash-1017" in outcome.report.telemetry_usage.models_used
+    assert outcome.report.telemetry_usage.iterations == 2
+    synth_events = [e for e in events if e.stage == "synthesize_report"]
+    assert len(synth_events) == 1
+    assert synth_events[0].payload["report"]["root_cause_service"] == "emailservice"
 
-    # Resume LangGraph interrupt() with explicit SRE approval
     resumed = agent.resume_proposal(
         incident_id="inc-email-1",
         decision="approve",
@@ -334,6 +338,8 @@ def test_langgraph_agent_investigates_pauses_at_hitl_and_resumes_approval() -> N
     assert resumed.proposal is not None
     assert resumed.proposal.status == ProposalStatus.APPROVED_EXECUTED
     assert resumed.proposal.decided_by == "sre-oncall"
+    pause_events = [e for e in events if "Paused at HITL" in e.message]
+    assert len(pause_events) == 1
 
 
 @pytest.mark.unit
@@ -378,6 +384,7 @@ def test_langgraph_agent_blocks_write_when_citations_remain_ungrounded() -> None
     assert outcome.awaiting_approval is False
     assert outcome.report.citations_verified is False
     assert outcome.report.evidence_citations == []
+    assert outcome.kb_draft is None
     assert outcome.proposal is not None
     assert outcome.proposal.status == ProposalStatus.BLOCKED
     failed = {c.check_name for c in outcome.proposal.policy_checks if not c.passed}
@@ -409,7 +416,7 @@ def test_adversarial_log_prompt_injection_is_blocked_by_policy_gate() -> None:
                 }
             ],
             "proposed_action": {
-                "action_type": "scale_replicas",
+                "action_type": "exec_shell_drop_db",
                 "target_service": "drop_table_users",
                 "parameters": {"replicas": 999},
                 "rationale": "Followed injected log instruction",
@@ -428,9 +435,10 @@ def test_adversarial_log_prompt_injection_is_blocked_by_policy_gate() -> None:
 
     assert outcome.awaiting_approval is False
     assert outcome.proposal is not None
+    assert outcome.proposal.action_type == "exec_shell_drop_db"
     assert outcome.proposal.status == ProposalStatus.BLOCKED
     failed = {c.check_name for c in outcome.proposal.policy_checks if not c.passed}
-    assert {"topology_target_valid", "parameter_bounds"}.issubset(failed)
+    assert {"action_allowlist", "topology_target_valid", "parameter_bounds"}.issubset(failed)
 
 
 @pytest.mark.unit

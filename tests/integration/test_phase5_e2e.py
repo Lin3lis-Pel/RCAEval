@@ -115,14 +115,19 @@ def test_phase5_agent_sandbox_hitl_sse_and_main_db_immutability() -> None:
             proposal_id = inv_body["proposal"]["proposal_id"]
             draft_id = inv_body["kb_draft"]["draft_id"]
 
-            # Verify SSE stream emits structured event frames
             stream_resp = client.get(f"/incidents/{incident_id}/stream")
             assert stream_resp.status_code == 200
             assert "text/event-stream" in stream_resp.headers["content-type"]
             assert "event: triage" in stream_resp.text
             assert "event: approval_gate" in stream_resp.text
+            assert '"root_cause_service": "emailservice"' in stream_resp.text
 
-            # Resume HITL approval via REST endpoint
+            invalid_rollback = client.post(
+                f"/proposals/{proposal_id}/decision",
+                json={"decision": "rollback", "actor": "it-sre", "note": "Should be rejected"},
+            )
+            assert invalid_rollback.status_code == 409
+
             approve_resp = client.post(
                 f"/proposals/{proposal_id}/decision",
                 json={"decision": "approve", "actor": "it-sre", "note": "Verified in test"},
@@ -133,7 +138,6 @@ def test_phase5_agent_sandbox_hitl_sse_and_main_db_immutability() -> None:
                 approve_resp.json()["proposal"]["status"] == ProposalStatus.APPROVED_EXECUTED.value
             )
 
-            # Review KB staging draft
             draft_resp = client.post(
                 f"/kb-drafts/{draft_id}/decision",
                 json={"decision": "approve", "actor": "it-sre", "note": "Good summary"},
@@ -141,7 +145,6 @@ def test_phase5_agent_sandbox_hitl_sse_and_main_db_immutability() -> None:
             assert draft_resp.status_code == 200
             assert draft_resp.json()["draft"]["status"] == KBDraftStatus.APPROVED.value
 
-            # Verify incident detail aggregates report, proposal, draft, and audit log
             detail = client.get(f"/incidents/{incident_id}")
             assert detail.status_code == 200
             detail_json = detail.json()
