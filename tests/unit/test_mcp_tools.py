@@ -301,7 +301,11 @@ def test_get_service_topology_returns_upstream_and_downstream_neighbors() -> Non
 
     tt_topo = toolkit.get_service_topology("tt", service="ts-train-service")
     assert tt_topo.system == "tt"
-    assert sorted(tt_topo.upstream_callers) == ["ts-basic-service", "ts-travel-service"]
+    assert sorted(tt_topo.upstream_callers) == [
+        "ts-basic-service",
+        "ts-travel-service",
+        "ts-travel2-service",
+    ]
     assert tt_topo.downstream_dependencies == []
 
     with pytest.raises(ValueError, match="Unsupported system"):

@@ -310,6 +310,16 @@ _SYSTEM_TOPOLOGIES: dict[str, dict[str, list[str]]] = {
             "ts-order-service",
             "ts-ticketinfo-service",
         ],
+        # Mirror high-speed travel dependencies for normal-speed train queries.
+        "ts-travel2-service": [
+            "ts-route-service",
+            "ts-train-service",
+            "ts-basic-service",
+            "ts-seat-service",
+            "ts-order-other-service",
+            "ts-ticketinfo-service",
+        ],
+        "ts-ticketinfo-service": ["ts-basic-service"],
         "ts-basic-service": [
             "ts-station-service",
             "ts-train-service",
@@ -333,6 +343,15 @@ _SYSTEM_TRIAGE_NOTES: dict[str, list[str]] = {
         "from upstream aggregators (ts-preserve-service, ts-travel-service, ts-ui-dashboard).",
     ],
 }
+
+
+def known_services_for_system(system: str) -> set[str]:
+    """Return the canonical set of valid microservice names for a benchmark system."""
+    graph = _SYSTEM_TOPOLOGIES.get(system.lower(), {})
+    services: set[str] = set(graph.keys())
+    for callees in graph.values():
+        services.update(callees)
+    return services
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
