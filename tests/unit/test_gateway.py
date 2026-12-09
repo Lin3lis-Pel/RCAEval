@@ -137,6 +137,52 @@ def test_gateway_falls_back_to_secondary_model_on_429() -> None:
 
 
 @pytest.mark.unit
+def test_gateway_caps_reasoning_tokens_and_falls_back_on_empty_completion() -> None:
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        model = str(body["model"])
+        if model == "deepseek/deepseek-v4.1-flash-1017":
+            return httpx.Response(
+                200,
+                json={
+                    "model": model,
+                    "choices": [{"message": {"content": ""}}],
+                    "usage": {"total_tokens": 4096, "completion_tokens": 4096, "cost": 0.001},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": model,
+                "choices": [{"message": {"content": '{"recovered": true}'}}],
+                "usage": {"total_tokens": 200, "completion_tokens": 60, "cost": 0.0002},
+            },
+        )
+
+    gateway = OpenRouterGateway(
+        _make_config(),
+        max_retries=0,
+        backoff_seconds=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    resp = gateway.chat(
+        tier=ModelTier.REASONING,
+        messages=[{"role": "user", "content": "diagnose"}],
+        max_tokens=4096,
+        reasoning_max_tokens=1536,
+    )
+
+    assert captured[0]["reasoning"] == {"max_tokens": 1536}
+    assert resp.model == "xiaomi/mimo-v2.6-flash"
+    assert resp.content == '{"recovered": true}'
+    assert gateway.total_cost_usd == pytest.approx(0.0012)
+
+
+@pytest.mark.unit
 def test_gateway_embed_redacts_pii_shares_budget_and_handles_400_dimensions_fallback() -> None:
     captured_payloads: list[dict[str, object]] = []
 

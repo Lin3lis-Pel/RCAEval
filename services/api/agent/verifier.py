@@ -27,6 +27,7 @@ from services.mcp_server.tools import (
     ServiceTopologyResult,
     TraceBottlenecksResult,
     known_services_for_system,
+    upstream_callers_for_service,
 )
 
 # Maps RCAEval fault labels to remediation classes that resolve the underlying fault mechanism.
@@ -365,6 +366,53 @@ def verify_citations(
         ungrounded_citations=ungrounded,
         failure_reasons=reasons,
     )
+
+
+def verify_action_alignment(
+    *,
+    action_type: str,
+    target_service: str,
+    root_cause_service: str,
+    fault_category: str,
+    system: str,
+) -> list[str]:
+    """Check whether an allowlisted proposed action matches the diagnosed fault mechanism & target.
+
+    Unrecognized action strings or unknown target services are intentionally left untouched so
+    adversarial/prompt-injected proposals proceed directly to `evaluate_remediation_policy` and
+    are hard-blocked instead of being coached into valid-looking retries.
+    """
+    try:
+        action_enum = ActionType(action_type)
+    except ValueError:
+        return []
+    known_svcs = known_services_for_system(system)
+    if known_svcs and target_service not in known_svcs:
+        return []
+    if action_enum == ActionType.DRAFT_POSTMORTEM:
+        return []
+
+    issues: list[str] = []
+    fault_key = fault_category.strip().lower()
+    valid_actions = FAULT_TO_VALID_ACTIONS.get(fault_key)
+    if valid_actions and action_enum not in valid_actions:
+        expected = sorted(a.value for a in valid_actions)
+        issues.append(
+            f"Remediation mismatch: fault '{fault_key}' requires one of {expected}, "
+            f"not '{action_enum.value}'."
+        )
+
+    is_caller_cb = (
+        action_enum == ActionType.APPLY_CIRCUIT_BREAKER
+        and fault_key in {"delay", "loss", "socket"}
+        and target_service in upstream_callers_for_service(system, root_cause_service)
+    )
+    if target_service != root_cause_service and not is_caller_cb:
+        issues.append(
+            f"Target service mismatch: proposed '{target_service}' does not match "
+            f"root_cause_service '{root_cause_service}'."
+        )
+    return issues
 
 
 @dataclass(frozen=True)

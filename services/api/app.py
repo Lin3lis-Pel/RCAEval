@@ -436,10 +436,24 @@ def build_default_app(settings: Settings | None = None) -> FastAPI:
     )
     repo = PostgresAgentRepository(cfg.postgres_dsn)
     toolkit = build_default_toolkit(cfg)
-    gateway = OpenRouterGateway(GatewayConfig.from_settings(cfg))
+    base_gw_cfg = GatewayConfig.from_settings(cfg)
+    # Scope hard per-incident caps on the orchestrator while giving the shared process gateway
+    # a higher global circuit breaker so long-running API servers do not lock out future alerts.
+    server_gw_cfg = GatewayConfig(
+        api_key=base_gw_cfg.api_key,
+        base_url=base_gw_cfg.base_url,
+        model_fast=base_gw_cfg.model_fast,
+        model_reasoning=base_gw_cfg.model_reasoning,
+        model_judge=base_gw_cfg.model_judge,
+        max_cost_usd=max(5.0, cfg.max_cost_usd * 20.0),
+        embedding_model=base_gw_cfg.embedding_model,
+        embedding_dimensions=base_gw_cfg.embedding_dimensions,
+    )
+    gateway = OpenRouterGateway(server_gw_cfg)
     orchestrator = RCAAgentOrchestrator(
         toolkit=toolkit,
         gateway=gateway,
+        max_incident_cost_usd=cfg.max_cost_usd,
         recent_proposals_provider=repo.list_recent_proposals_for_target,
     )
     return create_app(repository=repo, orchestrator=orchestrator)

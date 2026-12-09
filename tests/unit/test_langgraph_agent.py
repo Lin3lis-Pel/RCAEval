@@ -11,7 +11,7 @@ import pytest
 from packages.common.schemas import IncidentAlertData
 from packages.gateway.client import BudgetExceededError, ChatResponse, ModelTier
 from packages.rag.retriever import ALL_COLLECTIONS, CollectionName, RetrievalMode, SearchHit
-from services.api.agent.graph import RCAAgentOrchestrator
+from services.api.agent.graph import RCAAgentOrchestrator, _build_evidence_digest
 from services.api.schemas import (
     ActionType,
     InvestigationEvent,
@@ -172,6 +172,7 @@ class _ScriptedGateway:
     def __init__(self, responses: list[str | Exception]) -> None:
         self._responses = list(responses)
         self.calls: list[ModelTier] = []
+        self.seen_prompts: list[str] = []
         self._cost = 0.0
         self._tokens = 0
 
@@ -192,8 +193,10 @@ class _ScriptedGateway:
         max_tokens: int = 2048,
         response_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = "low",
+        reasoning_max_tokens: int | None = None,
     ) -> ChatResponse:
         self.calls.append(tier)
+        self.seen_prompts.append("\n".join(m.get("content", "") for m in messages))
         nxt = self._responses.pop(0) if self._responses else "{}"
         if isinstance(nxt, Exception):
             raise nxt
@@ -461,3 +464,570 @@ def test_budget_exceeded_gracefully_returns_fallback_grounded_report() -> None:
     assert outcome.proposal.status == ProposalStatus.PENDING_APPROVAL
     assert outcome.kb_draft is not None
     assert outcome.kb_draft.status == KBDraftStatus.DRAFT
+
+
+@pytest.mark.unit
+def test_evidence_digest_preserves_valid_json_and_all_modalities_under_bloat() -> None:
+    huge_traces = {
+        "total_error_spans": 500,
+        "error_chains": [
+            {
+                "path": ["frontend", "checkoutservice", f"svc-{i}"],
+                "leaf_service": f"svc-{i}",
+                "leaf_operation": "Op" + ("x" * 200),
+                "leaf_status_code": 4,
+                "occurrences": 10,
+                "sample_trace_id": f"trace-{i}",
+                "sample_span_id": f"span-{i}",
+            }
+            for i in range(25)
+        ],
+        "failing_operations": [],
+        "slowest_operations": [],
+    }
+    huge_logs = {
+        "total_matched_lines": 500,
+        "clusters": [
+            {
+                "service": "emailservice",
+                "template_id": f"tpl-{i}",
+                "count": 20,
+                "error_rate": 1.0,
+                "first_ts": 100,
+                "last_ts": 200,
+                "sample_message": "ERROR " + ("stackframe " * 120),
+            }
+            for i in range(20)
+        ],
+    }
+    observations = [
+        {"tool": "query_metric_anomalies", "args": {}, "result": {"system": "ob", "anomalies": []}},
+        {"tool": "query_trace_bottlenecks", "args": {}, "result": huge_traces},
+        {"tool": "search_incident_logs", "args": {}, "result": huge_logs},
+        {
+            "tool": "get_service_topology",
+            "args": {"service": "frontend"},
+            "result": {
+                "system": "ob",
+                "service": "frontend",
+                "edges": [{"caller": "frontend", "callee": "adservice"}],
+            },
+        },
+        {
+            "tool": "search_knowledge_base",
+            "args": {"query": "adservice"},
+            "result": {
+                "query": "adservice",
+                "hits": [
+                    {
+                        "collection": "kb_documents",
+                        "item_id": "runbook_code_bugs",
+                        "title": "Code Bugs",
+                        "score": 0.9,
+                        "content": "Rollback f1-f5 code regressions. " * 40,
+                    }
+                ],
+            },
+        },
+    ]
+
+    digest = _build_evidence_digest(observations, max_chars=9_000)
+    parsed = json.loads(digest)
+    tools_present = {item["tool"] for item in parsed}
+    assert tools_present == {
+        "query_metric_anomalies",
+        "query_trace_bottlenecks",
+        "search_incident_logs",
+        "get_service_topology",
+        "search_knowledge_base",
+    }
+    assert "frontend->adservice" in digest
+    assert "runbook_code_bugs" in digest
+
+
+@pytest.mark.unit
+def test_hypothesize_recovers_via_fast_tier_retry_when_reasoning_returns_empty_json() -> None:
+    toolkit = DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB())
+    recovered_json = json.dumps(
+        {
+            "decision": "conclude",
+            "root_cause_service": "emailservice",
+            "fault_category": "cpu",
+            "confidence": 0.91,
+            "summary": "Recovered diagnosis from compact retry without fallback.",
+            "remediation_steps": ["Scale emailservice replicas to 3."],
+            "evidence_citations": [
+                {
+                    "source_type": "metric",
+                    "service": "emailservice",
+                    "identifier": "cpu",
+                    "timestamp": 1705595484,
+                    "snippet": "cpu=96.5",
+                }
+            ],
+            "proposed_action": {
+                "action_type": "scale_replicas",
+                "target_service": "emailservice",
+                "parameters": {"replicas": 3, "previous_replicas": 1},
+                "rationale": "Scale saturated leaf service.",
+            },
+        }
+    )
+    gateway = _ScriptedGateway(
+        [
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice cpu"}),
+            "",  # Reasoning tier returned empty content after exhausting reasoning tokens
+            recovered_json,  # Bounded FAST-tier JSON recovery succeeds
+        ]
+    )
+
+    agent = RCAAgentOrchestrator(toolkit=toolkit, gateway=gateway)
+    outcome = agent.investigate(_sample_alert(), auto_dry_run=True)
+
+    assert not outcome.report.summary.startswith("Fallback grounded diagnosis")
+    assert outcome.report.root_cause_service == "emailservice"
+    assert outcome.report.fault_category == "cpu"
+    assert outcome.report.citations_verified is True
+    assert gateway.calls == [ModelTier.FAST, ModelTier.REASONING, ModelTier.FAST]
+
+
+@pytest.mark.unit
+def test_triage_filters_hallucinated_services_and_records_stage_timings() -> None:
+    toolkit = DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB())
+    gateway = _ScriptedGateway(
+        [
+            # Triage outputs fake aliases ("edge-gateway", "ob") alongside real "emailservice"
+            json.dumps(
+                {
+                    "suspected_services": ["edge-gateway", "ob", "emailservice"],
+                    "kb_query": "emailservice cpu",
+                }
+            ),
+            json.dumps(
+                {
+                    "decision": "conclude",
+                    "root_cause_service": "emailservice",
+                    "fault_category": "cpu",
+                    "confidence": 0.92,
+                    "summary": "emailservice CPU spike.",
+                    "remediation_steps": ["Scale replicas."],
+                    "evidence_citations": [
+                        {
+                            "source_type": "metric",
+                            "service": "emailservice",
+                            "identifier": "cpu",
+                            "timestamp": 1705595484,
+                            "snippet": "cpu=96.5",
+                        }
+                    ],
+                    "proposed_action": {
+                        "action_type": "scale_replicas",
+                        "target_service": "emailservice",
+                        "parameters": {"replicas": 3, "previous_replicas": 1},
+                        "rationale": "Scale saturated leaf service.",
+                    },
+                }
+            ),
+        ]
+    )
+
+    agent = RCAAgentOrchestrator(toolkit=toolkit, gateway=gateway)
+    outcome = agent.investigate(_sample_alert(), auto_dry_run=True)
+
+    triage_ev = next(e for e in outcome.events if e.stage == "triage")
+    assert triage_ev.payload["suspected_services"] == ["emailservice"]
+    assert isinstance(triage_ev.payload["stage_ms"], float)
+    investigate_evs = [e for e in outcome.events if e.stage == "investigate"]
+    invoked_tools = {e.tool_name for e in investigate_evs}
+    assert {
+        "query_metric_anomalies",
+        "query_trace_bottlenecks",
+        "search_incident_logs",
+        "search_knowledge_base",
+        "get_service_topology",
+        "correlate_incident_signals",
+        "evaluate_candidate_hypothesis",
+    }.issubset(invoked_tools)
+    assert all("stage_ms" in e.payload for e in investigate_evs)
+
+
+@pytest.mark.unit
+def test_action_alignment_check_self_corrects_restart_to_rollback_on_code_bug() -> None:
+    toolkit = DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB())
+    wrong_action = json.dumps(
+        {
+            "decision": "conclude",
+            "root_cause_service": "emailservice",
+            "fault_category": "f3",
+            "confidence": 0.90,
+            "summary": "Code regression f3 in emailservice.",
+            "remediation_steps": ["Restart emailservice."],
+            "evidence_citations": [
+                {
+                    "source_type": "metric",
+                    "service": "emailservice",
+                    "identifier": "cpu",
+                    "timestamp": 1705595484,
+                    "snippet": "cpu=96.5",
+                }
+            ],
+            "proposed_action": {
+                "action_type": "restart_service",
+                "target_service": "emailservice",
+                "parameters": {"max_pods": 1},
+                "rationale": "Try restarting.",
+            },
+        }
+    )
+    corrected_action = json.dumps(
+        {
+            "decision": "conclude",
+            "root_cause_service": "emailservice",
+            "fault_category": "f3",
+            "confidence": 0.91,
+            "summary": "Code regression f3 in emailservice; roll back release.",
+            "remediation_steps": ["Roll back emailservice by 1 revision."],
+            "evidence_citations": [
+                {
+                    "source_type": "metric",
+                    "service": "emailservice",
+                    "identifier": "cpu",
+                    "timestamp": 1705595484,
+                    "snippet": "cpu=96.5",
+                }
+            ],
+            "proposed_action": {
+                "action_type": "rollback_release",
+                "target_service": "emailservice",
+                "parameters": {"revision_offset": 1},
+                "rationale": "Revert code regression f3.",
+            },
+        }
+    )
+    gateway = _ScriptedGateway(
+        [
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice f3"}),
+            wrong_action,
+            corrected_action,
+        ]
+    )
+
+    agent = RCAAgentOrchestrator(toolkit=toolkit, gateway=gateway, max_verification_retries=1)
+    outcome = agent.investigate(_sample_alert(), auto_dry_run=True)
+
+    assert outcome.proposal is not None
+    assert outcome.proposal.action_type == ActionType.ROLLBACK_RELEASE.value
+    assert outcome.proposal.status == ProposalStatus.PENDING_APPROVAL
+    assert gateway.calls == [ModelTier.FAST, ModelTier.REASONING, ModelTier.REASONING]
+
+
+@pytest.mark.unit
+def test_tier25_auto_executes_medium_risk_but_pauses_high_risk_rollback_for_hitl() -> None:
+    toolkit = DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB())
+
+    # 1. High-confidence reversible MEDIUM-risk scale_replicas -> auto-executed without HITL pause
+    medium_gw = _ScriptedGateway(
+        [
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice cpu"}),
+            json.dumps(
+                {
+                    "decision": "conclude",
+                    "root_cause_service": "emailservice",
+                    "fault_category": "cpu",
+                    "confidence": 0.93,
+                    "summary": "emailservice CPU saturation.",
+                    "remediation_steps": ["Scale replicas to 3."],
+                    "evidence_citations": [
+                        {
+                            "source_type": "metric",
+                            "service": "emailservice",
+                            "identifier": "cpu",
+                            "timestamp": 1705595484,
+                            "snippet": "cpu=96.5",
+                        }
+                    ],
+                    "proposed_action": {
+                        "action_type": "scale_replicas",
+                        "target_service": "emailservice",
+                        "parameters": {"replicas": 3, "previous_replicas": 1},
+                        "rationale": "Relieve CPU saturation.",
+                    },
+                }
+            ),
+        ]
+    )
+    agent_med = RCAAgentOrchestrator(
+        toolkit=toolkit, gateway=medium_gw, auto_execute_medium_risk=True
+    )
+    med_outcome = agent_med.investigate(_sample_alert(), auto_dry_run=False)
+    assert med_outcome.awaiting_approval is False
+    assert med_outcome.proposal is not None
+    assert med_outcome.proposal.status == ProposalStatus.APPROVED_EXECUTED
+    assert med_outcome.proposal.decided_by == "aegis-tiered-autonomy"
+
+    # 2. HIGH-risk rollback_release -> still pauses at HITL interrupt even with Tier 2.5 enabled
+    high_gw = _ScriptedGateway(
+        [
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice f3"}),
+            json.dumps(
+                {
+                    "decision": "conclude",
+                    "root_cause_service": "emailservice",
+                    "fault_category": "f3",
+                    "confidence": 0.94,
+                    "summary": "emailservice code bug f3.",
+                    "remediation_steps": ["Rollback release."],
+                    "evidence_citations": [
+                        {
+                            "source_type": "metric",
+                            "service": "emailservice",
+                            "identifier": "cpu",
+                            "timestamp": 1705595484,
+                            "snippet": "cpu=96.5",
+                        }
+                    ],
+                    "proposed_action": {
+                        "action_type": "rollback_release",
+                        "target_service": "emailservice",
+                        "parameters": {"revision_offset": 1},
+                        "rationale": "Revert faulty release.",
+                    },
+                }
+            ),
+        ]
+    )
+    agent_high = RCAAgentOrchestrator(
+        toolkit=toolkit, gateway=high_gw, auto_execute_medium_risk=True
+    )
+    high_outcome = agent_high.investigate(_sample_alert(), auto_dry_run=False)
+    assert high_outcome.awaiting_approval is True
+    assert high_outcome.proposal is not None
+    assert high_outcome.proposal.status == ProposalStatus.PENDING_APPROVAL
+
+
+@pytest.mark.unit
+def test_agent_prompts_never_leak_benchmark_case_id() -> None:
+    toolkit = DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB())
+    gateway = _ScriptedGateway(
+        [
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice cpu"}),
+            json.dumps(
+                {
+                    "decision": "conclude",
+                    "root_cause_service": "emailservice",
+                    "fault_category": "cpu",
+                    "confidence": 0.92,
+                    "summary": "emailservice CPU spike.",
+                    "remediation_steps": ["Scale replicas."],
+                    "evidence_citations": [
+                        {
+                            "source_type": "metric",
+                            "service": "emailservice",
+                            "identifier": "cpu",
+                            "timestamp": 1705595484,
+                            "snippet": "cpu=96.5",
+                        }
+                    ],
+                    "proposed_action": {
+                        "action_type": "scale_replicas",
+                        "target_service": "emailservice",
+                        "parameters": {"replicas": 3, "previous_replicas": 1},
+                        "rationale": "Scale saturated leaf service.",
+                    },
+                }
+            ),
+        ]
+    )
+
+    agent = RCAAgentOrchestrator(toolkit=toolkit, gateway=gateway)
+    alert = _sample_alert()
+    agent.investigate(alert, auto_dry_run=True)
+
+    assert len(gateway.seen_prompts) == 2
+    assert all(alert.case_id not in prompt for prompt in gateway.seen_prompts)
+
+
+@pytest.mark.unit
+def test_per_incident_budget_cap_isolates_incidents_on_shared_gateway() -> None:
+    toolkit = DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB())
+    gateway = _ScriptedGateway(
+        [
+            # Incident 1 triage costs $0.001 -> hits per-incident cap of $0.0005 -> fallback on hypothesize
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice cpu"}),
+            # Incident 2 on the exact same orchestrator + gateway starts fresh at $0.0 -> triage runs!
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice cpu"}),
+        ]
+    )
+    agent = RCAAgentOrchestrator(
+        toolkit=toolkit,
+        gateway=gateway,
+        max_incident_cost_usd=0.0005,
+    )
+
+    out1 = agent.investigate(_sample_alert(), auto_dry_run=True)
+    alert2 = _sample_alert().model_copy(update={"incident_id": "inc-email-2"})
+    out2 = agent.investigate(alert2, auto_dry_run=True)
+
+    # Both incidents executed triage (proving incident 1 did NOT lock out incident 2) and then
+    # capped hypothesize cleanly into grounded fallback.
+    assert gateway.calls == [ModelTier.FAST, ModelTier.FAST]
+    assert out1.report.summary.startswith("Fallback grounded diagnosis")
+    assert out2.report.summary.startswith("Fallback grounded diagnosis")
+
+
+@pytest.mark.unit
+def test_telemetry_first_rag_and_tool7_self_correction_loop() -> None:
+    """Verify Tool 6 drives symptom-grounded KB queries and Tool 7 conflicts trigger self-correction."""
+    toolkit = DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB())
+    # First hypothesis claims code bug `f3` with rollback despite pure CPU=96.5% saturation;
+    # Tool 7 flags the physical contradiction and prompts retry into `cpu` + `scale_replicas`.
+    gateway = _ScriptedGateway(
+        [
+            json.dumps(
+                {"suspected_services": ["frontend"], "kb_query": "frontend slo degradation"}
+            ),
+            json.dumps(
+                {
+                    "decision": "conclude",
+                    "root_cause_service": "emailservice",
+                    "fault_category": "f3",
+                    "confidence": 0.85,
+                    "summary": "Suspected code defect in emailservice.",
+                    "remediation_steps": ["Rollback emailservice."],
+                    "evidence_citations": [
+                        {
+                            "source_type": "metric",
+                            "service": "emailservice",
+                            "identifier": "cpu",
+                            "timestamp": 1705595484,
+                            "snippet": "cpu=96.5",
+                        }
+                    ],
+                    "proposed_action": {
+                        "action_type": "rollback_release",
+                        "target_service": "emailservice",
+                        "parameters": {"revision_offset": 1},
+                        "rationale": "Revert suspected release.",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "decision": "conclude",
+                    "root_cause_service": "emailservice",
+                    "fault_category": "cpu",
+                    "confidence": 0.93,
+                    "summary": "emailservice CPU saturation confirmed at 96.5%.",
+                    "remediation_steps": ["Scale emailservice replicas."],
+                    "evidence_citations": [
+                        {
+                            "source_type": "metric",
+                            "service": "emailservice",
+                            "identifier": "cpu",
+                            "timestamp": 1705595484,
+                            "snippet": "cpu=96.5",
+                        }
+                    ],
+                    "proposed_action": {
+                        "action_type": "scale_replicas",
+                        "target_service": "emailservice",
+                        "parameters": {"replicas": 3, "previous_replicas": 1},
+                        "rationale": "Scale saturated leaf service.",
+                    },
+                }
+            ),
+        ]
+    )
+
+    agent = RCAAgentOrchestrator(toolkit=toolkit, gateway=gateway)
+    outcome = agent.investigate(_sample_alert(), auto_dry_run=True)
+
+    # Phase-2 KB search must have used Tool 6's correlated query mentioning emailservice, not just "frontend slo degradation".
+    kb_ev = next(e for e in outcome.events if e.tool_name == "search_knowledge_base")
+    assert "emailservice" in str(kb_ev.payload.get("args", {}).get("query", "")).lower()
+
+    # Tool 7 fired twice: first with verdict="conflict", then after self-correction with verdict="aligned".
+    eval_evs = [e for e in outcome.events if e.tool_name == "evaluate_candidate_hypothesis"]
+    assert len(eval_evs) == 2
+    assert eval_evs[0].payload["verdict"] == "conflict"
+    assert eval_evs[0].payload["safe_to_write_memory"] is False
+    assert eval_evs[1].payload["verdict"] == "aligned"
+    assert eval_evs[1].payload["safe_to_write_memory"] is True
+    assert outcome.report.fault_category == "cpu"
+    assert outcome.proposal is not None
+    assert outcome.proposal.action_type == ActionType.SCALE_REPLICAS
+
+
+@pytest.mark.unit
+def test_tiered_autonomy_escalates_to_hitl_when_tool7_detects_competing_signals() -> None:
+    """Even a high-confidence reversible MEDIUM action must pause for HITL on dual-signal ambiguity."""
+    from services.mcp_server.tools import LiveLogRow
+
+    class _AmbiguousRepo(_FakeRepo):
+        def fetch_live_logs(
+            self,
+            case_id: str,
+            *,
+            service: str | None = None,
+            query: str | None = None,
+            errors_only: bool = False,
+            start_ts: int | None = None,
+            end_ts: int | None = None,
+            limit: int = 2000,
+        ) -> list[LiveLogRow]:
+            _ = (query, errors_only, start_ts, end_ts, limit)
+            rows = [
+                LiveLogRow(
+                    case_id=case_id,
+                    system="ob",
+                    container_name="emailservice",
+                    ts=1705595484 + i,
+                    message='10.0.0.1 - "POST /send HTTP/1.1" 503 128',
+                )
+                for i in range(6)
+            ]
+            return [r for r in rows if service is None or r.container_name == service]
+
+    toolkit = DiagnosticToolkit(repository=_AmbiguousRepo(), retriever=_FakeKB())
+    gateway = _ScriptedGateway(
+        [
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice cpu"}),
+            json.dumps(
+                {
+                    "decision": "conclude",
+                    "root_cause_service": "emailservice",
+                    "fault_category": "cpu",
+                    "confidence": 0.94,
+                    "summary": "emailservice CPU saturation with concurrent 503 errors.",
+                    "remediation_steps": ["Scale emailservice replicas."],
+                    "evidence_citations": [
+                        {
+                            "source_type": "metric",
+                            "service": "emailservice",
+                            "identifier": "cpu",
+                            "timestamp": 1705595484,
+                            "snippet": "cpu=96.5",
+                        }
+                    ],
+                    "proposed_action": {
+                        "action_type": "scale_replicas",
+                        "target_service": "emailservice",
+                        "parameters": {"replicas": 3, "previous_replicas": 1},
+                        "rationale": "Scale saturated service.",
+                    },
+                }
+            ),
+        ]
+    )
+
+    agent = RCAAgentOrchestrator(toolkit=toolkit, gateway=gateway, auto_execute_medium_risk=True)
+    outcome = agent.investigate(_sample_alert(), auto_dry_run=False)
+
+    # Must pause at HITL instead of auto-executing despite confidence=0.94 and MEDIUM risk.
+    assert outcome.awaiting_approval is True
+    assert outcome.proposal is not None
+    assert outcome.proposal.status == ProposalStatus.PENDING_APPROVAL
+    gate_ev = next(e for e in outcome.events if e.stage == "approval_gate")
+    assert gate_ev.payload["hitl_recommended"] is True
+    assert any("competing_fault_families" in r for r in gate_ev.payload["escalation_reasons"])
+    assert "rollback_release" in gate_ev.payload["alternative_actions"]

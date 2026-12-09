@@ -21,11 +21,13 @@ from packages.rag.embedder import OpenRouterEmbedder
 from packages.rag.retriever import CollectionName, HybridRetriever, RetrievalMode
 from services.mcp_server.tools import (
     DiagnosticToolkit,
+    HypothesisEvaluationResult,
     IncidentLogsResult,
     KnowledgeSearchResult,
     MetricAnomaliesResult,
     PostgresTelemetryRepository,
     ServiceTopologyResult,
+    SignalCorrelationResult,
     TraceBottlenecksResult,
 )
 
@@ -208,6 +210,52 @@ def create_mcp_server(toolkit: DiagnosticToolkit) -> MCPServer:
         return _instrument_call(
             "get_service_topology",
             lambda: toolkit.get_service_topology(system, service=service),
+        )
+
+    @server.tool(
+        name="correlate_incident_signals",
+        description=(
+            "Cross-correlate metrics, traces, error logs, and topology to decode gRPC/HTTP error "
+            "codes, separate physical resource saturation from minor spikes, filter stale pre-fault "
+            "noise, and produce a symptom-grounded knowledge-base query."
+        ),
+    )
+    def correlate_incident_signals(
+        case_id: str,
+        system: str,
+    ) -> SignalCorrelationResult:
+        return _instrument_call(
+            "correlate_incident_signals",
+            lambda: toolkit.correlate_incident_signals(case_id, system=system),
+        )
+
+    @server.tool(
+        name="evaluate_candidate_hypothesis",
+        description=(
+            "Self-evaluate a candidate root-cause service, fault class, and proposed remediation "
+            "against correlated telemetry evidence to flag physical signal conflicts before acting."
+        ),
+    )
+    def evaluate_candidate_hypothesis(
+        case_id: str,
+        system: str,
+        candidate_service: str,
+        candidate_fault: str,
+        proposed_action: str,
+        target_service: str,
+        confidence: float = 0.8,
+    ) -> HypothesisEvaluationResult:
+        return _instrument_call(
+            "evaluate_candidate_hypothesis",
+            lambda: toolkit.evaluate_candidate_hypothesis(
+                case_id,
+                system=system,
+                candidate_service=candidate_service,
+                candidate_fault=candidate_fault,
+                proposed_action=proposed_action,
+                target_service=target_service,
+                confidence=confidence,
+            ),
         )
 
     return server
