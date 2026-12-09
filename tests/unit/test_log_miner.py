@@ -93,3 +93,16 @@ def test_mine_log_templates_returns_empty_list_for_empty_dataframe() -> None:
     empty_df = pd.DataFrame(columns=["timestamp", "container_name", "message"])
 
     assert mine_log_templates(empty_df, system="tt") == []
+
+
+@pytest.mark.unit
+def test_is_error_log_ignores_millisecond_503_timestamps_but_matches_http_503() -> None:
+    from packages.rag.log_miner import is_error_log
+
+    assert (
+        is_error_log("2024-06-11 17:17:10.503  INFO 1 --- [main] o.s.b.SpringApplication : ok")
+        is False
+    )
+    assert is_error_log("2024-06-11 17:17:10.500  DEBUG processing request id=12") is False
+    assert is_error_log('10.244.0.1 - "POST /api/v1/users/login HTTP/1.1" 503 197') is True
+    assert is_error_log("upstream returned status=502 bad gateway") is True

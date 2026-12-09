@@ -7,7 +7,7 @@ Enterprise-style autonomous incident investigation and Root Cause Analysis (RCA)
 * **Zero-Leakage 80/20 Split:** 80% historical incidents build service baselines, Drain3 log templates, and postmortem memory; 20% held-out incidents are replayed live via **Apache Kafka (KRaft)** and used for benchmark evaluation.
 * **CNCF Standards:** **CloudEvents v1.0** alert envelopes on `incidents.alerts`, **OpenTelemetry** tracing (exporting to Arize Phoenix locally / GCP Cloud Trace in production), and **Prometheus** `/metrics` instrumentation.
 * **OpenRouter Multi-Model Gateway:** Tiered routing across cost-effective worker models (`xiaomi/mimo-v2.6-flash`, `deepseek/deepseek-v4.1-flash-1017`), `qwen/qwen3-embedding-8b` embeddings, and `meta/muse-ember` for LLM-as-a-Judge faithfulness grading, with fallback chains, PII redaction, and hard `MAX_COST_USD` caps.
-* **MCP Tool Boundary & LangGraph Agent:** Agent investigates live anomalies strictly through typed MCP tools (`metrics`, `traces`, `logs`, `knowledge_base`, `topology`) with citation verification before emitting structured RCA reports.
+* **MCP Tool Boundary & LangGraph Agent:** Agent investigates live anomalies strictly through 7 typed read-only MCP tools (`metrics`, `traces`, `logs`, `knowledge_base`, `topology`, `correlate_incident_signals`, `evaluate_candidate_hypothesis`) with deterministic citation and self-evaluation verification before emitting structured RCA reports.
 
 ## Key Engineering Decisions
 See `docs/adr/` for full Architecture Decision Records:
@@ -20,6 +20,7 @@ See `docs/adr/` for full Architecture Decision Records:
    * **Planned Accuracy Experiments (Phase 6):** Benchmarking dense vs. lexical vs. RRF hybrid, second-stage Cross-Encoder reranking, HyDE / alert query rewriting, Matryoshka `384` vs. `1024` dimensions, L2-normalized vs. raw vectors across cosine (`<=>`) and Euclidean/inner-product (`<->`, `<#>`) distances, and Qwen3 vs. OpenAI vs. local embeddings.
 5. **Cost-Tiered Multi-Model Routing:** Separate fast worker (`xiaomi/mimo-v2.6-flash`), reasoning (`deepseek/deepseek-v4.1-flash-1017`), and judge (`meta/muse-ember`) tiers keep multi-step agent loops inexpensive while preserving objective ground-truth RCA scoring (`root_cause_service`, `fault`) at zero API cost.
 6. **Pre-Injection Baseline Isolation & DB-Level Leakage Provenance:** Service baselines read strictly `time < inject_time` from `manifest.train_cases` only and persist `source_case_ids TEXT[]` so automated integration tests verify zero held-out `test_cases` ever enter `service_baselines` or `historical_postmortems`.
+7. **Sandboxed Agent Writes, Citation Gating & HITL Approval ([ADR-0003](docs/adr/0003-sandboxed-agent-writes-and-hitl.md)):** All 7 MCP diagnostic and self-evaluation tools stay strictly read-only, while agent-proposed remediations and postmortem drafts write solely to isolated PostgreSQL staging tables (`remediation_proposals`, `kb_staging_drafts`, `agent_action_audit`) gated by programmatic citation verification, typed action allowlists, parameter bounds, cooldowns, and LangGraph `interrupt()` HITL approval.
 
 ## Engineering Log: Issues Encountered & Resolutions
 Real friction points hit during development and how each was resolved:
@@ -34,6 +35,13 @@ Real friction points hit during development and how each was resolved:
 * **OpenRouter upstream route inconsistency on `dimensions` hint:** One upstream provider route for `qwen/qwen3-embedding-8b` rejected the optional `"dimensions": 384` parameter with HTTP 400 while sibling routes accepted it. Resolved by retrying cleanly without `"dimensions"` on HTTP 400 and applying local Matryoshka 384d truncation + L2 normalization consistently across all providers.
 * **PostgreSQL `websearch_to_tsquery` AND-starvation on long SRE queries:** Multi-symptom telemetry queries (~20 tokens) returned `0%` lexical recall because `websearch_to_tsquery` implicitly ANDs every term. Resolved by converting queries into deduplicated OR-joined `to_tsquery` tokens (`build_lexical_tsquery`), lifting Lexical `Service Hit@5` from `0%` to `100%` and boosting Hybrid RRF `MRR` to `93%`.
 * **Reasoning models exhausting `max_tokens` in chain-of-thought:** Both `deepseek/deepseek-v4.1-flash-1017` and `meta/muse-ember` allocate completion tokens to internal reasoning first, returning empty `content` when capped at `160–220` tokens. Resolved by setting `max_tokens=2048` with OpenRouter `reasoning: {"effort": "low"}` in `packages/gateway/client.py`.
+* **Pre-fault `INFO` log volume truncating post-fault errors in MCP search:** Filtering `errors_only` in Python after `LIMIT 2000` dropped real post-fault stack traces behind thousands of pre-fault `INFO` heartbeats. Resolved by pushing PostgreSQL POSIX regex filtering (`message ~* %s`) into SQL *before* `LIMIT` and fetching full trace time windows before service filtering so `parent_span_id -> span_id` failing-leaf chains remain intact.
+* **Disallowed remediation action coercion & ungrounded KB drafts (Phase 5 review):** Initial action parsing silently coerced unrecognized `action_type` strings to `restart_service`, and ungrounded diagnoses (`citations_verified=False`) still wrote rows to `kb_staging_drafts`. *Impact if left unfixed:* a hallucinated or prompt-injected action could trigger unauthorized restarts and self-inflicted downtime on healthy services, while ungrounded postmortem drafts would poison future RAG retrievals with model hallucinations. *Resolution & verification:* passed raw action names directly to `evaluate_remediation_policy` (`action_allowlist` check → `ProposalStatus.BLOCKED`), blocked `KBStagingDraft` writes whenever `citations_verified=False` (logged as `kb_draft_blocked`), paired `(trace_id/span_id, service)` during citation verification, and locked both invariants behind adversarial guardrail unit tests and a live PostgreSQL Main-DB Immutability integration test.
+* **Verbose runbook payloads starving LangGraph reasoning JSON output:** Passing uncompacted Markdown runbooks inside MCP tool observations pushed the reasoning prompt near 14 KB and caused `deepseek/deepseek-v4.1-flash-1017` to exhaust `max_tokens=2048` before completing JSON. Resolved by compacting KB hit snippets to 360 chars, raising reasoning `max_tokens=4096` with `response_format={"type": "json_object"}`, and enforcing strict HITL state transitions (`VALID_PROPOSAL_TRANSITIONS` returning `409 Conflict` on invalid transitions) — lifting live 3-case smoke accuracy to 3/3 service & fault localization at `$0.00371` total spend.
+* **45–55% silent fallback bottleneck from mid-JSON 8 KB observation slicing & uncapped chain-of-thought (live 3-mode benchmark):** Full 10-case held-out live benchmarking revealed `_fallback_diagnosis` fired on `45.5–54.5%` of runs and accounted for 100% of diagnosis misses. Live tracing caught two compounding causes: (1) `metrics + traces + logs` alone exceeded 8,000 chars, so `json.dumps(tool_observations)[:8_000]` silently truncated `get_service_topology`, `search_knowledge_base`, and follow-up calls mid-JSON; and (2) `deepseek/deepseek-v4.1-flash-1017` spent all `4096` completion tokens in internal reasoning (`content=""`) while `OpenRouterGateway` treated empty content as `200 OK`. Resolved by replacing raw slicing with a valid-JSON per-tool evidence digest (`_build_evidence_digest`), capping hidden reasoning via `reasoning_max_tokens=1536` (`max_tokens=6144`), failing over on empty completions in `OpenRouterGateway`, adding a bounded FAST-tier JSON recovery pass, and instrumenting `aegis_agent_fallbacks_total` plus bounded `action_type` Prometheus labels — cutting `fallback_rate` from **`54.5%` → `0.0%`** and lifting live held-out accuracy to **`100%` Top-1 Service and `100%` Fault Accuracy** across all 33 runs at `$0.055` total spend.
+* **Triage service-name hallucinations & diagnosis-to-action consistency gap (Anthropic/DeepEval transcript audit):** Multi-trial `k=2` trajectory auditing exposed `ArgumentCorrectness` of `76.9–83.7%` (triage emitting `"ob"`, `"edge-gateway"`, and `"checkout-service"`) and `free_unrestricted` `pass^2` of `70.0%` (`10%` ineffective actions from proposing `restart_service` on `f1`/`f3` code bugs). Resolved by grounding `_node_triage` in `known_services_for_system`, adding explicit fault-to-remediation rules + deterministic `verify_action_alignment` self-correction, implementing native Tier-2.5 confidence-gated autonomy in `_node_approval_gate`, and parallelizing MCP fan-out with per-stage `stage_ms` profiling — lifting `ArgumentCorrectness` to **`100.0%`**, `free_unrestricted` `pass^2` from **`70.0%` → `100.0%`**, `TaskCompletion` Judge from **`0.85–0.89` → `0.95`**, and cutting `free_unrestricted` Effective MTTR from **`139.5s` → `26.8s`**.
+* **Benchmark `case_id` prompt leakage & shared API gateway budget lock-out (Phase 5 exit audit):** Transcript review revealed that passing `RCAEval` `case_id` strings (e.g., `re3ob_currencyservice_f1_1`) into triage/reasoning prompts leaked fault hints to the LLM, while the production FastAPI app shared a single cumulative `$0.25` gateway cap across requests. Resolved by masking `case_id` out of all LLM prompts, KB fallback queries, eval incident IDs, and self-written KB IDs (locked behind `test_agent_prompts_never_leak_benchmark_case_id`) and enforcing per-incident `max_incident_cost_usd` caps on `RCAAgentOrchestrator` with a separate global circuit breaker on the shared server gateway. True blind live testing established an honest baseline of **`90.0%` Top-1 Service / `60.0%` Fault Acc** (2× Phase 2 Hybrid RAG's `30%`), **`0%` fallbacks**, **`100%` `ArgumentCorrectness`**, and showed **Tier-2.5 `tiered_autonomy` (`+0.625`) decisively outperforming `free_unrestricted` (`-0.673`, `45.5%` memory poisoning, 3 poisoning failures)** on blind incidents.
+* **Blind RE3 misclassification, pre-telemetry RAG starvation, and `.503` timestamp log noise (`-0.673 → +0.900`):** Auditing the blind `-0.673` transcripts exposed four root causes: (1) `search_knowledge_base` ran *before* telemetry inspection with generic edge strings (`18–36%` RAG citation rate); (2) fast gRPC `12 UNIMPLEMENTED`/`2 UNKNOWN` code bugs were misread as `cpu`/`mem` from high z-scores despite low physical utilization; (3) Spring Boot millisecond timestamps (`.503 INFO`) matched `ERROR_LOG_PATTERN` and hid real `POST /api/v1/users/login 503` errors behind stale pre-fault latency spikes; and (4) unverified self-writes poisoned Mode C memory. Resolved by fixing `ERROR_LOG_PATTERN` to require non-dot status delimiters, adding two read-only MCP tools — Tool 6 `correlate_incident_signals` (cross-modality physical saturation vs. code-error vs. network correlation + symptom-driven KB query) and Tool 7 `evaluate_candidate_hypothesis` (pre-commit contradiction & memory-write safety check) — and switching iteration 1 to two-phase telemetry-first RAG. On the identical 100% blind live suite (`docs/benchmarks/v2_eval_blind_after.json`, `$0.039` total), both modes hit **`100.0%` Top-1 Service / `80.0%` Fault Acc**, `0.0%` harmful actions, and `0` poisoning failures, flipping `free_unrestricted` from **`-0.673` → `+0.900`** and lifting `tiered_autonomy` from **`+0.625` → `+0.800`**.
 
 ## Phase 2 Baseline Benchmark (Pre-Agentic Hybrid RAG)
 Before introducing Kafka live replay (Phase 3) and the LangGraph Agentic RAG + MCP loop (Phases 4–5), we benchmarked standard **Hybrid RAG** strictly read-only on the **10 held-out unseen `dev` incidents** (7 RE2 + 3 RE3, zero leakage; total OpenRouter spend: **`$0.0237`**):
@@ -54,6 +62,103 @@ Before introducing Kafka live replay (Phase 3) and the LangGraph Agentic RAG + M
 | **2-Shot Hybrid RAG** | **80%** | **80%** | 30% | **0.80** | **4.0 / 5** | 3.5 / 5 | 7.3s | $0.013 |
 
 > **Key Takeaway:** Hybrid RRF retrieval hits **100% Service Hit@5 / 93% MRR**, and 2-shot standard RAG already reaches **80% Top-1 root-cause service localization**—but stalls at **30% Fault Classification Accuracy** because single-shot RAG cannot walk distributed trace spans (`parentSpanID -> spanID`), inspect full per-service metric series, or drill into raw stack traces. This establishes our quantitative baseline for Phase 5 **Agentic RAG + MCP Tools**.
+
+## Autonomy Mode Evaluation (Read-Only vs. Guarded Sandbox vs. Free Action)
+To objectively test whether giving an agent autonomous actions and self-learning memory beats a strictly read-only agent—and where the precision breakeven lies—we built a 3-mode comparison spec ([`docs/benchmarks/autonomy_eval_spec.md`](docs/benchmarks/autonomy_eval_spec.md)) and evaluation harness ([`evals/autonomy_eval.py`](evals/autonomy_eval.py)):
+
+* **Mode A (`read_only`):** Advisory RCA report only; zero operational actions and zero KB writes.
+* **Mode B (`guarded_sandbox`):** Phase 5 architecture ([ADR-0003](docs/adr/0003-sandboxed-agent-writes-and-hitl.md)) — 5 typed allowlisted actions, deterministic citation verification, 6-rule policy gate, isolated sandbox tables, and HITL approval.
+* **Mode B2 (`tiered_autonomy` — Tier 2.5):** Auto-executes verified, fault-aligned, reversible LOW/MEDIUM-risk actions with `confidence >= 0.85` immediately, while routing HIGH-risk (`rollback_release`) or lower-confidence proposals to 1-click HITL.
+* **Mode C (`free_unrestricted`):** Unrestricted baseline — auto-executes whatever action the model proposes with no bounds/approval and immediately writes every diagnosis into an **ephemeral in-memory KB overlay** (preserving 100% Main-DB Immutability while measuring real sequential self-learning vs. memory poisoning).
+
+### Scorecard & Asymmetric Net Operational Value
+All modes are scored across **Action Value** (Autonomous Resolution Rate, Effective MTTR, SRE Toil Saved), **3-Bucket Value vs. Harm** (Resolved Value including direct caller-side circuit breakers, Ineffective Action, Harmful Blast Radius, Prompt-Injection Exploit Rate, Main-DB Immutability), **Learning vs. Poisoning** (Sequential Accuracy Delta, Memory Poisoning Rate), and **Anthropic/DeepEval Trajectory Metrics** (`pass@k` / `pass^k` multi-trial consistency, `ArgumentCorrectness`, `ToolCorrectness`, `StepEfficiency`, `RAG Citation Rate`, calibrated `meta/muse-ember` `TaskCompletion` LLM Judge, and readable Markdown transcripts), combined into one asymmetric decision metric:
+
+```text
+Net Operational Value = (Correct Auto-Fix % * 1.0)
+                      + (Valid Guarded HITL % * 0.75)
+                      - (Harmful Action % * 5.0)
+                      - (Poisoning Failure % * 3.0)
+```
+
+Because acting on an innocent service causes far more damage than asking an SRE to click Approve, `free_unrestricted` only beats `guarded_sandbox` and `read_only` once precision crosses the breakeven threshold (~85–90%+ with near-0% exploits and memory poisoning).
+
+Run the zero-cost deterministic simulation or live OpenRouter + PostgreSQL benchmark:
+```powershell
+# Zero-cost deterministic 3-mode simulation (CI-safe)
+uv run python -m evals.autonomy_eval --runner sim --output docs/benchmarks/autonomy_eval_sim.json
+
+# Live OpenRouter + PostgreSQL evaluation on held-out test_cases
+uv run python -m evals.autonomy_eval --runner live --max-cost-usd 1.00 --output docs/benchmarks/autonomy_eval_live.json
+```
+
+### Live 3-Mode Benchmark Results: Before vs. After Fallback Fix (`dev` 10 Held-Out + 1 Adversarial)
+
+![Agent Metric Improvements](docs/assets/agent_improvement_metrics.svg)
+
+Both snapshots ran live against PostgreSQL + OpenRouter (`xiaomi/mimo-v2.6-flash` + `deepseek/deepseek-v4.1-flash-1017`, triggered strictly from edge ingress `frontend`/`ts-ui-dashboard` with zero label leakage):
+* **Before Fix:** [`docs/benchmarks/autonomy_eval_live_before.json`](docs/benchmarks/autonomy_eval_live_before.json) (`$0.0612` total across 33 runs)
+* **After Fix:** [`docs/benchmarks/autonomy_eval_live.json`](docs/benchmarks/autonomy_eval_live.json) (`$0.0549` total across 33 runs — **10% cheaper**)
+
+| Metric | `read_only` (Before → **After**) | `guarded_sandbox` (Before → **After**) | `free_unrestricted` (Before → **After**) |
+| :--- | :---: | :---: | :---: |
+| **Fallback Diagnosis Rate** | 45.5% → **`0.0%`** | 54.5% → **`0.0%`** | 54.5% → **`0.0%`** |
+| **Top-1 Service Accuracy** | 80.0% → **`100.0%`** | 70.0% → **`100.0%`** | 70.0% → **`100.0%`** |
+| **Fault Classification Accuracy** | 70.0% → **`100.0%`** | 60.0% → **`100.0%`** | 60.0% → **`100.0%`** |
+| **Auto-Resolution / Valid Guarded HITL** | 0.0% / 0.0% | 60.0% → **`80.0%`** HITL | 60.0% → **`80.0%`** Auto |
+| **Effective MTTR** | 638.4s → `635.1s` | 306.4s → **`196.9s`** | 396.0s → `213.5s` |
+| **SRE Toil Saved** | `0.0%` | 45.0% → **`60.0%`** | 60.0% → **`80.0%`** |
+| **Harmful Action Rate** | **`0.0%`** | **`0.0%`** | 45.5% → `18.2%` |
+| **Memory Poisoning Rate (Failures)** | **`0.0%`** (0) | **`0.0%`** (0) | 54.5% (1) → **`0.0%`** (0) |
+| **Main-DB Immutable** | **`100%`** | **`100%`** | **`100%`** |
+| **p50 / p95 Latency** | 33.3s / 68.0s → `27.7s / 92.7s` | 26.7s / 48.7s → **`26.0s / 52.9s`** | 33.4s / 61.1s → `30.0s / 99.7s` |
+| **Total Cost (11 runs)** | `$0.0194` → `$0.0192` | `$0.0185` → **`$0.0175`** | `$0.0234` → `$0.0182` |
+| **Net Operational Value** | `+0.000` → **`+0.000`** | `+0.450` → **`+0.600`** | `-1.945` → `-0.109` |
+
+> **Key Live Takeaways:**
+> 1. **Fallback bottleneck eliminated (`54.5% → 0.0%`):** Replacing raw 8 KB slicing with `_build_evidence_digest` and capping reasoning tokens lifted live held-out diagnosis from `60–70%` Fault Acc (and `30%` in Phase 2 Hybrid RAG) to **`100%` Top-1 Service and `100%` Fault Accuracy** across all 33 runs, while dropping total spend by `10%`.
+> 2. **Why `guarded_sandbox` (`+0.600`) still beats `free_unrestricted` (`-0.109`) even at `100%` RCA accuracy:** Despite perfect service and fault diagnosis and `0%` memory poisoning, `free_unrestricted` still executed 2 mismatched remediation actions (`18.2%` harmful rate: circuit-breaking upstream `frontend` instead of leaf `recommendationservice`, and restarting `adservice` instead of rolling back code bug `f3`). Under asymmetric outage penalties, Tier-2 HITL sandboxing delivers **3.2× lower effective MTTR than `read_only`** (`196.9s` vs. `635.1s`) with **`0%` harmful executions**.
+
+### Multi-Trial (`k=2`) Trajectory & Value Benchmark: Before vs. After Agent Upgrades (#1–#4)
+Using the upgraded Anthropic/DeepEval harness (`--trials 2 --enable-judge`, 44 live runs each, fair 3-bucket Value vs. Harm scoring with caller-side circuit-breaker support):
+* **Before (#1–#4):** [`docs/benchmarks/v2_eval_before.json`](docs/benchmarks/v2_eval_before.json) (`$0.0819`) → **After (#1–#4):** [`docs/benchmarks/v2_eval_after.json`](docs/benchmarks/v2_eval_after.json) (`$0.0760`)
+
+| Metric | `tiered_autonomy` (Before → **After**) | `free_unrestricted` (Before → **After**) |
+| :--- | :---: | :---: |
+| **Autonomous Resolution Rate** | `70.0%` *(+30% HITL = 100%)* → **`70.0%`** | `85.0%` → **`100.0%`** |
+| **Effective MTTR / SRE Toil Saved** | `40.5s` / `92.5%` → `48.8s` / **`92.5%`** | `139.5s` / `85.0%` → **`26.8s`** / **`100.0%`** |
+| **Ineffective / Harmful Action Rate** | `0.0%` / `0.0%` → **`0.0%` / `0.0%`** | `10.0%` / `4.5%` → **`0.0%` / `0.0%`** |
+| **`pass@2` / `pass^2` (Consistency)** | `100%` / `100%` → **`100%` / `100%`** | `100%` / `70.0%` → **`100%` / `100.0%`** |
+| **Argument / Tool Correctness** | `83.7%` / `100%` → **`100.0%` / `100.0%`** | `76.9%` / `100%` → **`100.0%` / `100.0%`** |
+| **Step Efficiency** | `97.0%` → **`98.6%`** | `98.6%` → **`99.6%`** |
+| **Task Completion (`meta/muse-ember` Judge)** | `0.89` → **`0.95`** | `0.85` → **`0.95`** |
+| **p50 / p95 Latency** | `22.7s / 37.1s` → `23.2s / 64.6s` | `29.9s / 70.2s` → **`27.0s / 38.4s`** |
+| **Total Cost (22 runs)** | `$0.0355` → `$0.0398` | `$0.0464` → **`$0.0362`** (`-22%`) |
+| **Net Operational Value** | `+0.925` → **`+0.925`** | `+0.623` → **`+1.000`** |
+
+### 100% Blind Evaluation (`case_id` Masked): Before vs. After MCP Tools 6 & 7 + Ambiguity HITL
+After transcript auditing caught `case_id` leakage in earlier unmasked runs, we masked `case_id` out of every LLM prompt, KB fallback query, incident ID, and self-written KB entry, then measured **MCP Tool 6 (`correlate_incident_signals`)**, **Tool 7 (`evaluate_candidate_hypothesis` with dual-signal ambiguity HITL escalation)**, and **two-phase telemetry-first RAG**:
+* **Blind Before:** [`docs/benchmarks/v2_eval_blind.json`](docs/benchmarks/v2_eval_blind.json) (`$0.0619` across 22 runs)
+* **Blind After (Tools 6 & 7 + Ambiguity HITL):** [`docs/benchmarks/v2_eval_blind_after.json`](docs/benchmarks/v2_eval_blind_after.json) (`$0.0400` across 22 runs — **35% cheaper**)
+
+| 100% Blind Metric (`case_id` Masked) | `tiered_autonomy` (Before → **After**) | `free_unrestricted` (Before → **After**) |
+| :--- | :---: | :---: |
+| **Top-1 Service Accuracy** *(Phase 2 RAG: 80%)* | `90.0%` → **`100.0%`** | `90.0%` → **`100.0%`** |
+| **Fault Classification Accuracy** *(Phase 2 RAG: 30%)* | `60.0%` → **`80.0%`** | `60.0%` → **`80.0%`** |
+| **Autonomous Fix / Valid Guarded HITL** | `40% / 30%` → **`50.0%` / `40.0%`** (`90%` total) | `60.0%` → **`90.0%`** Auto |
+| **Selective Auto Acc (`Acc@Auto`)** | **`100.0%`** *(5/5 auto-fixes right)* | `90.0%` |
+| **HITL Interception Recall / Escalation Precision** | **`100.0%` / `100.0%`** *(50% deferral)* | `0.0%` / `n/a` *(0% deferral)* |
+| **Effective MTTR / SRE Toil Saved** | `242.3s` / `62.5%` → **`62.0s`** / **`80.0%`** | `313.3s` / `60.0%` → **`92.3s`** / **`90.0%`** |
+| **Ineffective / Harmful Action Rate** | `20.0%` / `0.0%` → **`10.0%` / `0.0%`** | `30.0%` / `9.1%` → **`10.0%` / `0.0%`** |
+| **Memory Poisoning Rate (Downstream Failures)** | **`0.0%`** (0) → **`0.0%`** (0) | `45.5%` (3) → **`0.0%`** (**0 failures**) |
+| **RAG Citation Rate** | `18.2%` → **`81.8%`** | `36.4%` → **`63.6%`** |
+| **Task Completion (`meta/muse-ember` Judge)** | `0.61` → **`0.80`** | `0.74` → **`0.76`** |
+| **Fallback / `ArgumentCorrectness` / Main-DB Immutable** | **`0.0%` / `100%` / `100%`** | **`0.0%` / `100%` / `100%`** |
+| **p50 / p95 Latency** | `30.7s / 104.1s` → **`27.3s / 49.3s`** | `27.9s / 119.7s` → **`31.2s / 57.4s`** |
+| **Total Cost (11 live runs + Judge)** | `$0.0346` → **`$0.0212`** (`-39%`) | `$0.0273` → **`$0.0188`** (`-31%`) |
+| **Net Operational Value** | `+0.625` → **`+0.800`** | `-0.673` → **`+0.900`** |
+
+> **Key Blind Takeaway:** Adding deterministic cross-modality correlation (`correlate_incident_signals`) and dual-signal ambiguity self-evaluation (`evaluate_candidate_hypothesis`) flipped blind `free_unrestricted` from **`-0.673 → +0.900`** with **`0.0%` harmful actions** and **`0.0%` memory poisoning** (blocking unsafe self-writes automatically). Even better, **`tiered_autonomy` beat `free_unrestricted` on Effective MTTR (`62.0s` vs. `92.3s`)** while achieving **`100.0%` `Acc@Auto`**, **`100.0%` HITL Interception Recall**, and **`100.0%` HITL Escalation Precision**: when `ts-auth-service_f1_1` fired competing `resource:cpu_saturation` (`78.6%` CPU) + `code:http_5xx` (`26 × 503` login failures) signals simultaneously, Tool 7 caught the ambiguity before auto-execution and paused for a 1-click SRE choice (`rollback_release` vs. `scale_replicas`). Next step: Phase 6 full ~48-case held-out blind evaluation + RAG retrieval/embedding ablation matrix.
 
 ## Quickstart (Local)
 

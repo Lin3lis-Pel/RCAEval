@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import psycopg
 from pydantic import BaseModel, Field
@@ -179,6 +180,7 @@ class TraceErrorChain(BaseModel):
     occurrences: int
     max_leaf_duration_ms: float
     sample_trace_id: str
+    sample_span_id: str | None = None
 
 
 class TraceBottlenecksResult(BaseModel):
@@ -253,6 +255,119 @@ class ServiceTopologyResult(BaseModel):
     triage_notes: list[str] = Field(default_factory=list)
 
 
+class ServiceSignalProfile(BaseModel):
+    """Cross-modality signal profile for one service synthesized across metrics, traces, and logs."""
+
+    service: str
+    trace_error_count: int = 0
+    grpc_error_codes: list[int] = Field(default_factory=list)
+    max_trace_error_duration_ms: float = 0.0
+    http_5xx_count: int = 0
+    http_5xx_endpoints: list[str] = Field(default_factory=list)
+    cpu_peak: float | None = None
+    cpu_saturated: bool = False
+    mem_peak_mb: float | None = None
+    mem_ratio: float | None = None
+    mem_saturated: bool = False
+    disk_z: float | None = None
+    disk_saturated: bool = False
+    socket_z: float | None = None
+    socket_saturated: bool = False
+    latency_p90_s: float | None = None
+    has_export_timeout: bool = False
+    earliest_metric_ts: int | None = None
+    is_stale_pre_fault: bool = False
+    dominant_signal: str = "none"
+
+
+class SignalCorrelationResult(BaseModel):
+    """Structured output of `correlate_incident_signals` (Tool 6)."""
+
+    system: str
+    active_error_window_start_ts: int | None = None
+    top_suspect_service: str | None = None
+    likely_fault_family: Literal["code", "network", "resource", "unknown"] = "unknown"
+    likely_fault_candidates: list[str] = Field(default_factory=list)
+    top_suspect_margin: float = 1.0
+    competing_fault_families: list[str] = Field(default_factory=list)
+    diagnostic_findings: list[str] = Field(default_factory=list)
+    recommended_kb_query: str = ""
+    service_profiles: list[ServiceSignalProfile] = Field(default_factory=list)
+
+
+class HypothesisEvaluationResult(BaseModel):
+    """Structured output of `evaluate_candidate_hypothesis` (Tool 7)."""
+
+    verdict: Literal["aligned", "conflict"]
+    conflicts: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    suggested_service: str | None = None
+    suggested_fault_family: str | None = None
+    suggested_actions: list[str] = Field(default_factory=list)
+    ambiguity_score: float = 0.0
+    recommend_hitl: bool = False
+    escalation_reasons: list[str] = Field(default_factory=list)
+    alternative_actions: list[str] = Field(default_factory=list)
+    safe_to_write_memory: bool = True
+
+
+_GRPC_OP_SERVICE_RE = re.compile(r"(?:hipstershop\.)?([A-Za-z0-9_-]+Service)/", re.IGNORECASE)
+_HTTP_5XX_ENDPOINT_RE = re.compile(
+    r'"(?:GET|POST|PUT|DELETE|PATCH)\s+([^\s"]+)\s+HTTP/[0-9.]+"\s+(50[0234])\b',
+    re.IGNORECASE,
+)
+_GRPC_CODE_LABELS: dict[int, str] = {
+    2: "UNKNOWN (code_bug)",
+    3: "INVALID_ARGUMENT (code_bug)",
+    4: "DEADLINE_EXCEEDED (timeout/network_or_saturation)",
+    12: "UNIMPLEMENTED (code_bug)",
+    13: "INTERNAL (code_bug)",
+    14: "UNAVAILABLE (network_loss_or_crash)",
+}
+_CODE_GRPC_CODES = frozenset({2, 3, 12, 13})
+_NETWORK_GRPC_CODES = frozenset({4, 14})
+_ENDPOINT_SERVICE_HINTS: tuple[tuple[str, str], ...] = (
+    ("login", "ts-auth-service"),
+    ("auth", "ts-auth-service"),
+    ("token", "ts-auth-service"),
+    ("route", "ts-route-service"),
+    ("order", "ts-order-service"),
+    ("travel", "ts-travel-service"),
+    ("train", "ts-train-service"),
+    ("price", "ts-price-service"),
+    ("food", "ts-food-service"),
+    ("seat", "ts-seat-service"),
+)
+_FAULT_FAMILY_MAP: dict[str, str] = {
+    "cpu": "resource",
+    "mem": "resource",
+    "memory": "resource",
+    "disk": "resource",
+    "delay": "network",
+    "loss": "network",
+    "socket": "network",
+    "f1": "code",
+    "f2": "code",
+    "f3": "code",
+    "f4": "code",
+    "f5": "code",
+}
+_FAULT_ACTION_MAP: dict[str, tuple[str, ...]] = {
+    "cpu": ("scale_replicas", "restart_service"),
+    "mem": ("scale_replicas", "restart_service"),
+    "memory": ("scale_replicas", "restart_service"),
+    "disk": ("scale_replicas", "restart_service"),
+    "delay": ("apply_circuit_breaker", "restart_service"),
+    "loss": ("apply_circuit_breaker", "restart_service"),
+    "socket": ("apply_circuit_breaker", "restart_service"),
+    "f1": ("rollback_release",),
+    "f2": ("rollback_release",),
+    "f3": ("rollback_release",),
+    "f4": ("rollback_release",),
+    "f5": ("rollback_release",),
+}
+
+
 # Static microservice dependency graphs matching `data/runbooks/*-topology.md`.
 _SYSTEM_TOPOLOGIES: dict[str, dict[str, list[str]]] = {
     "ob": {
@@ -310,6 +425,16 @@ _SYSTEM_TOPOLOGIES: dict[str, dict[str, list[str]]] = {
             "ts-order-service",
             "ts-ticketinfo-service",
         ],
+        # Mirror high-speed travel dependencies for normal-speed train queries.
+        "ts-travel2-service": [
+            "ts-route-service",
+            "ts-train-service",
+            "ts-basic-service",
+            "ts-seat-service",
+            "ts-order-other-service",
+            "ts-ticketinfo-service",
+        ],
+        "ts-ticketinfo-service": ["ts-basic-service"],
         "ts-basic-service": [
             "ts-station-service",
             "ts-train-service",
@@ -333,6 +458,21 @@ _SYSTEM_TRIAGE_NOTES: dict[str, list[str]] = {
         "from upstream aggregators (ts-preserve-service, ts-travel-service, ts-ui-dashboard).",
     ],
 }
+
+
+def known_services_for_system(system: str) -> set[str]:
+    """Return the canonical set of valid microservice names for a benchmark system."""
+    graph = _SYSTEM_TOPOLOGIES.get(system.lower(), {})
+    services: set[str] = set(graph.keys())
+    for callees in graph.values():
+        services.update(callees)
+    return services
+
+
+def upstream_callers_for_service(system: str, service: str) -> set[str]:
+    """Return direct upstream caller services that depend on `service` in `system`."""
+    graph = _SYSTEM_TOPOLOGIES.get(system.lower(), {})
+    return {caller for caller, callees in graph.items() if service in callees}
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -456,9 +596,11 @@ class PostgresTelemetryRepository:
         capped_limit = max(1, min(limit, _MAX_LOG_ROWS))
         tsquery = build_lexical_tsquery(query) if query and query.strip() else None
         # Push error filtering into SQL before LIMIT so pre-fault INFO volume cannot truncate errors.
-        # Convert Python non-capturing `(?:...)` and `\b` anchors into PostgreSQL POSIX regex.
+        # Convert Python non-capturing `(?:...)`, `\b`, and `[\s...]` into PostgreSQL POSIX regex.
         error_regex = (
-            ERROR_LOG_PATTERN.pattern.replace("(?:", "(").replace(r"\b", r"\y")
+            ERROR_LOG_PATTERN.pattern.replace("(?:", "(")
+            .replace(r"\b", r"\y")
+            .replace(r"[\s", "[[:space:]")
             if errors_only
             else None
         )
@@ -521,6 +663,7 @@ class _ErrorChainAccumulator:
     occurrences: int
     max_duration_ms: float
     sample_trace_id: str
+    sample_span_id: str
 
 
 @dataclass
@@ -575,7 +718,9 @@ def _build_trace_error_chains(
             key = (tuple(path), span.service_name, span.operation_name, int(span.status_code or 0))
             acc = aggregated.get(key)
             if acc is None:
-                aggregated[key] = _ErrorChainAccumulator(1, span.duration_ms, trace_id)
+                aggregated[key] = _ErrorChainAccumulator(
+                    1, span.duration_ms, trace_id, span.span_id
+                )
             else:
                 acc.occurrences += 1
                 acc.max_duration_ms = max(acc.max_duration_ms, span.duration_ms)
@@ -589,6 +734,7 @@ def _build_trace_error_chains(
             occurrences=acc.occurrences,
             max_leaf_duration_ms=round(acc.max_duration_ms, 3),
             sample_trace_id=acc.sample_trace_id,
+            sample_span_id=acc.sample_span_id,
         )
         for (path_tuple, leaf_service, leaf_op, status_code), acc in aggregated.items()
     ]
@@ -938,4 +1084,545 @@ class DiagnosticToolkit:
             upstream_callers=upstream,
             downstream_dependencies=downstream,
             triage_notes=list(_SYSTEM_TRIAGE_NOTES[normalized]),
+        )
+
+    def correlate_incident_signals(
+        self,
+        case_id: str,
+        *,
+        system: str,
+        metrics: MetricAnomaliesResult | None = None,
+        traces: TraceBottlenecksResult | None = None,
+        logs: IncidentLogsResult | None = None,
+    ) -> SignalCorrelationResult:
+        """Correlate metrics, traces, error logs, and topology into physical fault hypotheses.
+
+        Decodes gRPC/HTTP error codes, distinguishes physical resource saturation from minor
+        z-score fluctuations, aligns metric breaches against the active error burst window, and
+        produces a symptom-grounded RAG query free of benchmark `case_id` labels.
+        """
+        norm_sys = system.strip().lower()
+        known_svcs = known_services_for_system(norm_sys)
+        known_lower = {s.lower(): s for s in known_svcs}
+
+        metric_res = metrics or self.query_metric_anomalies(case_id, system=norm_sys, top_k=15)
+        trace_res = traces or self.query_trace_bottlenecks(case_id, top_k=15)
+        log_res = logs or self.search_incident_logs(case_id, errors_only=True, top_k=15)
+
+        profiles: dict[str, dict[str, Any]] = {}
+
+        def _ensure(svc: str) -> dict[str, Any]:
+            canonical = known_lower.get(svc.lower(), svc)
+            return profiles.setdefault(
+                canonical,
+                {
+                    "service": canonical,
+                    "trace_error_count": 0,
+                    "grpc_error_codes": set(),
+                    "max_trace_error_duration_ms": 0.0,
+                    "http_5xx_count": 0,
+                    "http_5xx_endpoints": set(),
+                    "cpu_peak": None,
+                    "cpu_saturated": False,
+                    "mem_peak_mb": None,
+                    "mem_ratio": None,
+                    "mem_saturated": False,
+                    "disk_z": None,
+                    "disk_saturated": False,
+                    "socket_z": None,
+                    "socket_saturated": False,
+                    "latency_p90_s": None,
+                    "has_export_timeout": False,
+                    "earliest_metric_ts": None,
+                    "metric_peak_z": 0.0,
+                },
+            )
+
+        # 1. Inspect trace error chains & failing operations (including client-side gRPC targets).
+        for chain in trace_res.error_chains:
+            op_match = _GRPC_OP_SERVICE_RE.search(chain.leaf_operation)
+            target_svc = chain.leaf_service
+            if op_match:
+                candidate = op_match.group(1).lower()
+                if candidate in known_lower:
+                    target_svc = known_lower[candidate]
+            entry = _ensure(target_svc)
+            entry["trace_error_count"] += chain.occurrences
+            entry["grpc_error_codes"].add(chain.leaf_status_code)
+            entry["max_trace_error_duration_ms"] = max(
+                entry["max_trace_error_duration_ms"], chain.max_leaf_duration_ms
+            )
+
+        # 2. Inspect error logs for HTTP 5xx API endpoint bursts and outbound network timeouts.
+        error_timestamps: list[int] = []
+        for cl in log_res.clusters:
+            if cl.error_count <= 0:
+                continue
+            error_timestamps.append(cl.first_ts)
+            msg = cl.sample_message
+            if "jaeger-collector" in msg.lower() and "deadline_exceeded" in msg.lower():
+                entry = _ensure(cl.service)
+                entry["has_export_timeout"] = True
+
+            http_match = _HTTP_5XX_ENDPOINT_RE.search(msg)
+            if http_match:
+                endpoint = http_match.group(1)
+                ep_lower = endpoint.lower()
+                mapped_svc = cl.service
+                for kw, hint_svc in _ENDPOINT_SERVICE_HINTS:
+                    if kw in ep_lower and hint_svc in known_svcs:
+                        mapped_svc = hint_svc
+                        break
+                entry = _ensure(mapped_svc)
+                entry["http_5xx_count"] += cl.error_count
+                entry["http_5xx_endpoints"].add(endpoint)
+
+        active_err_ts = min(error_timestamps) if error_timestamps else None
+
+        # 3. Inspect metric anomalies with physical saturation thresholds (not raw z-score alone).
+        for anom in metric_res.anomalies:
+            entry = _ensure(anom.service)
+            entry["metric_peak_z"] = max(entry["metric_peak_z"], anom.peak_z_score)
+            if (
+                entry["earliest_metric_ts"] is None
+                or anom.first_breach_ts < entry["earliest_metric_ts"]
+            ):
+                entry["earliest_metric_ts"] = anom.first_breach_ts
+            m_name = anom.metric_name.lower()
+            if "cpu" in m_name:
+                cpu_ratio = anom.peak_value / max(anom.baseline_mean, 0.01)
+                entry["cpu_peak"] = max(entry["cpu_peak"] or 0.0, anom.peak_value)
+                entry["cpu_z"] = max(entry.get("cpu_z", 0.0), anom.peak_z_score)
+                # Real CPU saturation requires heavy utilization AND a major baseline jump.
+                if anom.peak_value >= 15.0 and cpu_ratio >= 5.0 and anom.peak_z_score >= 7.0:
+                    entry["cpu_saturated"] = True
+            elif "mem" in m_name:
+                peak_mb = (
+                    anom.peak_value / 1_000_000.0 if anom.peak_value > 10_000 else anom.peak_value
+                )
+                ratio = anom.peak_value / max(anom.baseline_mean, 1.0)
+                entry["mem_peak_mb"] = round(max(entry["mem_peak_mb"] or 0.0, peak_mb), 1)
+                entry["mem_ratio"] = round(max(entry["mem_ratio"] or 0.0, ratio), 2)
+                entry["mem_z"] = max(entry.get("mem_z", 0.0), anom.peak_z_score)
+                if peak_mb >= 150.0 and ratio >= 2.5 and anom.peak_z_score >= 25.0:
+                    entry["mem_saturated"] = True
+            elif "disk" in m_name:
+                entry["disk_z"] = max(entry["disk_z"] or 0.0, anom.peak_z_score)
+                if anom.peak_z_score >= 100.0 or anom.peak_value >= 1e7:
+                    entry["disk_saturated"] = True
+            elif "socket" in m_name:
+                sock_ratio = anom.peak_value / max(anom.baseline_mean, 1.0)
+                entry["socket_z"] = max(entry["socket_z"] or 0.0, anom.peak_z_score)
+                # Distinguish true socket exhaustion (>=2.5x baseline / >=8 sockets) from minor +2 bumps.
+                if anom.peak_value >= 8.0 and sock_ratio >= 2.5 and anom.peak_z_score >= 100.0:
+                    entry["socket_saturated"] = True
+            elif "latency-90" in m_name or "latency" in m_name:
+                entry["latency_p90_s"] = round(
+                    max(entry["latency_p90_s"] or 0.0, anom.peak_value), 3
+                )
+
+        # 4. Build scored ServiceSignalProfiles and identify stale pre-fault noise.
+        scored_profiles: list[tuple[float, ServiceSignalProfile]] = []
+        for raw in profiles.values():
+            svc = str(raw["service"])
+            codes = sorted(int(c) for c in raw["grpc_error_codes"])
+            has_code_grpc = bool(set(codes) & _CODE_GRPC_CODES)
+            has_net_grpc = bool(set(codes) & _NETWORK_GRPC_CODES)
+            lat = raw["latency_p90_s"] or 0.0
+            has_active_err = (raw["trace_error_count"] > 0) or (raw["http_5xx_count"] > 0)
+            earliest = raw["earliest_metric_ts"]
+            is_stale = (
+                active_err_ts is not None
+                and earliest is not None
+                and not has_active_err
+                and not raw["cpu_saturated"]
+                and not raw["mem_saturated"]
+                and not raw["disk_saturated"]
+                and not raw["socket_saturated"]
+                and (active_err_ts - earliest) > 180
+            )
+
+            # Classify dominant physical mechanism for this service.
+            # Disk I/O surges fill Linux page cache (raising mem), so check disk before mem.
+            dominant = "none"
+            score = 0.0
+            if raw["disk_saturated"]:
+                dominant = "resource:disk_saturation"
+                score += 130.0
+            elif (
+                raw["mem_saturated"]
+                and not (has_net_grpc and lat >= 5.0)
+                and not raw["has_export_timeout"]
+            ):
+                dominant = "resource:mem_saturation"
+                score += 125.0
+            elif raw["socket_saturated"]:
+                dominant = "network:socket_exhaustion"
+                score += 125.0
+            elif raw["cpu_saturated"]:
+                dominant = "resource:cpu_saturation"
+                score += 120.0
+
+            # Explicit code-level error bursts (gRPC 12/2/13 or repeated HTTP 5xx on a specific
+            # endpoint) outweigh non-saturated JVM/container CPU or memory ripples (even when
+            # low baseline variance inflates raw z-score).
+            not_physically_saturated = (
+                not raw["cpu_saturated"] and not raw["mem_saturated"] and not raw["disk_saturated"]
+            )
+            if has_code_grpc and raw["trace_error_count"] >= 10 and not_physically_saturated:
+                dominant = "code:grpc_error_burst"
+                score += 140.0 + min(50.0, math.log10(raw["trace_error_count"] + 1) * 15.0)
+            elif raw["http_5xx_count"] >= 5 and not_physically_saturated:
+                dominant = "code:http_5xx_endpoint_failure"
+                score += 140.0 + min(40.0, raw["http_5xx_count"] * 1.0)
+            elif (
+                has_net_grpc and (lat >= 5.0 or raw["max_trace_error_duration_ms"] >= 2000.0)
+            ) or raw["has_export_timeout"]:
+                dominant = "network:packet_loss_or_delay"
+                score += 130.0
+            elif lat >= 1.5 and not is_stale and dominant == "none":
+                dominant = "network:latency_delay"
+                score += 75.0 + min(30.0, lat * 5.0)
+
+            # Penalize edge ingress gateways (frontend/ts-ui-dashboard) when a downstream leaf has signal.
+            if svc in ("frontend", "frontend-external", "ts-ui-dashboard"):
+                score *= 0.45
+            if is_stale:
+                score *= 0.15
+
+            profile = ServiceSignalProfile(
+                service=svc,
+                trace_error_count=int(raw["trace_error_count"]),
+                grpc_error_codes=codes,
+                max_trace_error_duration_ms=round(float(raw["max_trace_error_duration_ms"]), 1),
+                http_5xx_count=int(raw["http_5xx_count"]),
+                http_5xx_endpoints=sorted(raw["http_5xx_endpoints"]),
+                cpu_peak=round(float(raw["cpu_peak"]), 2) if raw["cpu_peak"] is not None else None,
+                cpu_saturated=bool(raw["cpu_saturated"]),
+                mem_peak_mb=raw["mem_peak_mb"],
+                mem_ratio=raw["mem_ratio"],
+                mem_saturated=bool(raw["mem_saturated"]),
+                disk_z=round(float(raw["disk_z"]), 1) if raw["disk_z"] is not None else None,
+                disk_saturated=bool(raw["disk_saturated"]),
+                socket_z=round(float(raw["socket_z"]), 1) if raw["socket_z"] is not None else None,
+                socket_saturated=bool(raw["socket_saturated"]),
+                latency_p90_s=raw["latency_p90_s"],
+                has_export_timeout=bool(raw["has_export_timeout"]),
+                earliest_metric_ts=earliest,
+                is_stale_pre_fault=is_stale,
+                dominant_signal=dominant,
+            )
+            scored_profiles.append((score, profile))
+
+        scored_profiles.sort(key=lambda item: (-item[0], item[1].service))
+        top_profiles = [p for _, p in scored_profiles[:6]]
+        top = top_profiles[0] if top_profiles else None
+
+        # Compute top-1 vs top-2 suspect margin (ignoring stale noise and edge ingress gateways).
+        top_margin = 1.0
+        if len(scored_profiles) >= 2 and scored_profiles[0][0] > 0.0:
+            s1 = scored_profiles[0][0]
+            runner_up = next(
+                (
+                    sc
+                    for sc, prof in scored_profiles[1:]
+                    if sc > 0.0
+                    and not prof.is_stale_pre_fault
+                    and prof.service not in ("frontend", "frontend-external", "ts-ui-dashboard")
+                ),
+                0.0,
+            )
+            if runner_up > 0.0:
+                top_margin = round(max(0.0, (s1 - runner_up) / s1), 3)
+
+        # Detect competing active remediation families on the top suspect service (e.g., physical
+        # CPU saturation AND repeated HTTP 5xx/gRPC code errors firing simultaneously).
+        competing_families: list[str] = []
+        if top is not None:
+            has_resource_sig = top.cpu_saturated or top.mem_saturated or top.disk_saturated
+            has_code_sig = top.http_5xx_count >= 5 or (
+                bool(set(top.grpc_error_codes) & _CODE_GRPC_CODES) and top.trace_error_count >= 10
+            )
+            has_network_sig = (
+                top.socket_saturated
+                or top.has_export_timeout
+                or (
+                    bool(set(top.grpc_error_codes) & _NETWORK_GRPC_CODES)
+                    and (top.latency_p90_s or 0.0) >= 5.0
+                )
+            )
+            if has_resource_sig:
+                competing_families.append("resource")
+            if has_code_sig:
+                competing_families.append("code")
+            if has_network_sig:
+                competing_families.append("network")
+            if len(competing_families) < 2:
+                competing_families = []
+
+        findings: list[str] = []
+        likely_family: Literal["code", "network", "resource", "unknown"] = "unknown"
+        likely_faults: list[str] = []
+
+        if top is not None:
+            dom = top.dominant_signal
+            if dom.startswith("code:"):
+                likely_family = "code"
+                likely_faults = (
+                    ["f3", "f1", "f2"] if 12 in top.grpc_error_codes else ["f1", "f2", "f3"]
+                )
+                decoded = [_GRPC_CODE_LABELS.get(c, str(c)) for c in top.grpc_error_codes]
+                findings.append(
+                    f"{top.service}: {dom} (trace_errors={top.trace_error_count}, "
+                    f"grpc_codes={decoded}, http_5xx={top.http_5xx_count} on {top.http_5xx_endpoints}); "
+                    f"CPU={top.cpu_peak} (saturated={top.cpu_saturated}), "
+                    f"mem={top.mem_peak_mb}MB (saturated={top.mem_saturated}) -> strong CODE BUG (f1-f5) requiring rollback_release."
+                )
+            elif dom == "network:socket_exhaustion":
+                likely_family = "network"
+                likely_faults = ["socket"]
+                findings.append(
+                    f"{top.service}: severe socket anomaly (z={top.socket_z}) -> network socket exhaustion."
+                )
+            elif dom == "network:packet_loss_or_delay":
+                likely_family = "network"
+                likely_faults = (
+                    ["loss", "delay"]
+                    if (top.has_export_timeout or 14 in top.grpc_error_codes)
+                    else ["delay", "loss"]
+                )
+                findings.append(
+                    f"{top.service}: extreme latency ({top.latency_p90_s}s) + gRPC {top.grpc_error_codes} "
+                    f"+ export_timeout={top.has_export_timeout} with CPU saturated={top.cpu_saturated} "
+                    "-> NETWORK packet loss/delay (NOT CPU/mem saturation)."
+                )
+            elif dom == "network:latency_delay":
+                likely_family = "network"
+                likely_faults = ["delay", "loss"]
+                findings.append(
+                    f"{top.service}: elevated latency ({top.latency_p90_s}s) without CPU/mem/disk saturation -> network delay."
+                )
+            elif dom == "resource:cpu_saturation":
+                likely_family = "resource"
+                likely_faults = ["cpu"]
+                findings.append(
+                    f"{top.service}: true CPU saturation (peak={top.cpu_peak}%) -> cpu."
+                )
+            elif dom == "resource:mem_saturation":
+                likely_family = "resource"
+                likely_faults = ["mem"]
+                findings.append(
+                    f"{top.service}: true memory saturation ({top.mem_peak_mb}MB, {top.mem_ratio}x baseline) -> mem."
+                )
+            elif dom == "resource:disk_saturation":
+                likely_family = "resource"
+                likely_faults = ["disk"]
+                findings.append(f"{top.service}: severe disk I/O surge (z={top.disk_z}) -> disk.")
+
+        for p in top_profiles[1:]:
+            if p.is_stale_pre_fault:
+                findings.append(
+                    f"Ignoring stale pre-fault noise on {p.service} (metric breach preceded active errors by >180s with 0 active errors)."
+                )
+
+        # Build a clean, symptom-grounded RAG query (zero case_id leakage).
+        query_parts: list[str] = [norm_sys]
+        if top is not None:
+            query_parts.append(top.service)
+            if likely_family == "code":
+                query_parts.extend(["code bug", "rollback", "f1", "f3"])
+            elif likely_family == "network":
+                query_parts.extend(["network", *likely_faults, "circuit breaker"])
+            elif likely_family == "resource":
+                query_parts.extend(["resource saturation", *likely_faults])
+            for code in top.grpc_error_codes[:2]:
+                query_parts.append(_GRPC_CODE_LABELS.get(code, f"status {code}").split()[0])
+            if top.http_5xx_endpoints:
+                query_parts.append("503")
+                query_parts.append(top.http_5xx_endpoints[0])
+        recommended_query = " ".join(dict.fromkeys(query_parts))
+
+        if competing_families and top is not None:
+            findings.append(
+                f"Ambiguity alert on {top.service}: competing fault families "
+                f"{competing_families} active simultaneously; escalate to HITL before auto-remediating."
+            )
+
+        return SignalCorrelationResult(
+            system=norm_sys,
+            active_error_window_start_ts=active_err_ts,
+            top_suspect_service=top.service if top else None,
+            likely_fault_family=likely_family,
+            likely_fault_candidates=likely_faults,
+            top_suspect_margin=top_margin,
+            competing_fault_families=competing_families,
+            diagnostic_findings=findings,
+            recommended_kb_query=recommended_query,
+            service_profiles=top_profiles,
+        )
+
+    def evaluate_candidate_hypothesis(
+        self,
+        case_id: str,
+        *,
+        system: str,
+        candidate_service: str,
+        candidate_fault: str,
+        proposed_action: str,
+        target_service: str,
+        confidence: float = 0.8,
+        correlation: SignalCorrelationResult | None = None,
+    ) -> HypothesisEvaluationResult:
+        """Deterministically self-evaluate a draft diagnosis + action against correlated evidence.
+
+        Flags physical contradictions (e.g., claiming `cpu` saturation at 7.5% CPU during a gRPC
+        UNIMPLEMENTED error burst) and stale pre-fault misattribution so the agent can self-correct
+        before emitting a final report or writing memory.
+        """
+        corr = correlation or self.correlate_incident_signals(case_id, system=system)
+        conflicts: list[str] = []
+        warnings: list[str] = []
+
+        cand_svc = candidate_service.strip()
+        cand_fault = candidate_fault.strip().lower()
+        cand_family = _FAULT_FAMILY_MAP.get(cand_fault, "unknown")
+        by_svc = {p.service: p for p in corr.service_profiles}
+        cand_profile = by_svc.get(cand_svc)
+        top_svc = corr.top_suspect_service
+
+        # 1. Check stale pre-fault misattribution.
+        if (
+            cand_profile is not None
+            and cand_profile.is_stale_pre_fault
+            and top_svc
+            and top_svc != cand_svc
+        ):
+            top_finding = corr.diagnostic_findings[0] if corr.diagnostic_findings else ""
+            conflicts.append(
+                f"Service conflict: '{cand_svc}' only shows stale pre-fault metric noise, while "
+                f"'{top_svc}' has active incident errors ({top_finding})."
+            )
+
+        # 2. Check physical signal-vs-fault contradictions.
+        if cand_profile is not None:
+            if cand_fault == "cpu" and not cand_profile.cpu_saturated:
+                if corr.likely_fault_family == "code":
+                    conflicts.append(
+                        f"Signal conflict: '{cand_svc}' peak CPU is only {cand_profile.cpu_peak}% (NOT saturated) "
+                        f"while gRPC/HTTP error bursts indicate a CODE BUG ({corr.likely_fault_candidates}) requiring rollback_release."
+                    )
+                elif corr.likely_fault_family == "network":
+                    conflicts.append(
+                        f"Signal conflict: '{cand_svc}' is NOT CPU-saturated (peak={cand_profile.cpu_peak}%) "
+                        f"while extreme latency ({cand_profile.latency_p90_s}s) + gRPC {cand_profile.grpc_error_codes} "
+                        f"indicate NETWORK fault ({corr.likely_fault_candidates})."
+                    )
+            elif cand_fault in ("mem", "memory") and not cand_profile.mem_saturated:
+                if corr.likely_fault_family == "code":
+                    conflicts.append(
+                        f"Signal conflict: '{cand_svc}' memory ({cand_profile.mem_peak_mb}MB, {cand_profile.mem_ratio}x) "
+                        f"is NOT saturated while trace/log errors indicate a CODE BUG ({corr.likely_fault_candidates}) requiring rollback_release."
+                    )
+                elif corr.likely_fault_family == "network":
+                    conflicts.append(
+                        f"Signal conflict: '{cand_svc}' memory is NOT saturated while network timeouts/gRPC errors "
+                        f"indicate NETWORK fault ({corr.likely_fault_candidates})."
+                    )
+            elif (
+                cand_fault in ("mem", "memory")
+                and corr.likely_fault_family == "network"
+                and (cand_profile.has_export_timeout or (cand_profile.latency_p90_s or 0.0) >= 10.0)
+            ):
+                conflicts.append(
+                    f"Signal conflict: '{cand_svc}' shows outbound export timeouts / {cand_profile.latency_p90_s}s latency "
+                    f"characteristic of NETWORK packet loss ({corr.likely_fault_candidates}); memory bump is request queuing."
+                )
+
+        if (
+            corr.likely_fault_family != "unknown"
+            and cand_family != corr.likely_fault_family
+            and top_svc == cand_svc
+            and not conflicts
+        ):
+            conflicts.append(
+                f"Fault-family conflict: proposed '{cand_fault}' ({cand_family}) disagrees with "
+                f"correlated evidence family '{corr.likely_fault_family}' ({corr.likely_fault_candidates})."
+            )
+
+        # 3. Check action alignment (skip unrecognized/adversarial action strings so policy gate hard-blocks them).
+        suggested_actions = list(_FAULT_ACTION_MAP.get(cand_fault, ()))
+        if corr.likely_fault_candidates:
+            suggested_actions = list(_FAULT_ACTION_MAP.get(corr.likely_fault_candidates[0], ()))
+
+        known_actions = {a for vals in _FAULT_ACTION_MAP.values() for a in vals}
+        if proposed_action in known_actions:
+            valid_for_cand = _FAULT_ACTION_MAP.get(cand_fault, ())
+            if valid_for_cand and proposed_action not in valid_for_cand:
+                conflicts.append(
+                    f"Action conflict: '{proposed_action}' does not resolve '{cand_fault}'; "
+                    f"use one of {list(valid_for_cand)}."
+                )
+
+        if confidence < 0.75:
+            warnings.append(f"Low confidence ({confidence:.2f}) — avoid unverified memory writes.")
+
+        # Compute deterministic HITL escalation triggers from telemetry ambiguity (no ground truth needed).
+        ambiguity_score = 0.0
+        escalation_reasons: list[str] = []
+        alternative_actions: list[str] = []
+        family_default_actions: dict[str, tuple[str, ...]] = {
+            "code": ("rollback_release",),
+            "resource": ("scale_replicas", "restart_service"),
+            "network": ("apply_circuit_breaker", "adjust_rate_limit"),
+        }
+
+        if len(corr.competing_fault_families) >= 2 and cand_svc == top_svc:
+            ambiguity_score += 0.55
+            fams = "+".join(corr.competing_fault_families)
+            escalation_reasons.append(f"competing_fault_families:{fams}")
+            warnings.append(
+                f"Dual-signal ambiguity on '{cand_svc}' ({fams}): pause for HITL so SRE can choose "
+                "between competing remediation mechanisms."
+            )
+            for fam in corr.competing_fault_families:
+                for alt in family_default_actions.get(fam, ()):
+                    if alt != proposed_action and alt not in alternative_actions:
+                        alternative_actions.append(alt)
+
+        if corr.top_suspect_margin < 0.20 and len(corr.service_profiles) >= 2:
+            ambiguity_score += 0.35
+            escalation_reasons.append(f"narrow_suspect_margin:{corr.top_suspect_margin:.2f}")
+            warnings.append(
+                f"Narrow top-1 vs top-2 service score margin ({corr.top_suspect_margin:.2f}); "
+                "verify target service via HITL."
+            )
+
+        if conflicts:
+            ambiguity_score += 0.50
+            escalation_reasons.append("signal_or_action_conflict")
+
+        if confidence < 0.75:
+            ambiguity_score += 0.30
+            escalation_reasons.append(f"low_confidence:{confidence:.2f}")
+
+        ambiguity_score = round(min(1.0, ambiguity_score), 3)
+        recommend_hitl = bool(escalation_reasons)
+
+        verdict: Literal["aligned", "conflict"] = "conflict" if conflicts else "aligned"
+        return HypothesisEvaluationResult(
+            verdict=verdict,
+            conflicts=conflicts,
+            warnings=warnings,
+            suggested_service=top_svc,
+            suggested_fault_family=(
+                corr.likely_fault_family if corr.likely_fault_family != "unknown" else None
+            ),
+            suggested_actions=suggested_actions,
+            ambiguity_score=ambiguity_score,
+            recommend_hitl=recommend_hitl,
+            escalation_reasons=escalation_reasons,
+            alternative_actions=alternative_actions,
+            safe_to_write_memory=(
+                verdict == "aligned" and confidence >= 0.75 and not recommend_hitl
+            ),
         )

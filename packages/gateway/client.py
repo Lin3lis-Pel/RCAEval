@@ -217,6 +217,7 @@ class OpenRouterGateway:
         max_tokens: int = 2048,
         response_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = "low",
+        reasoning_max_tokens: int | None = None,
     ) -> ChatResponse:
         """Send a redacted chat completion through the tier's fallback chain under budget caps."""
         self._assert_budget()
@@ -239,7 +240,11 @@ class OpenRouterGateway:
                     "temperature": temperature,
                     "max_tokens": max_tokens,
                 }
-                if reasoning_effort is not None:
+                # Explicit reasoning_max_tokens caps hidden chain-of-thought so reasoning models
+                # cannot exhaust max_tokens and return an empty JSON completion.
+                if reasoning_max_tokens is not None:
+                    payload["reasoning"] = {"max_tokens": reasoning_max_tokens}
+                elif reasoning_effort is not None:
                     payload["reasoning"] = {"effort": reasoning_effort}
                 if response_format is not None:
                     payload["response_format"] = response_format
@@ -261,13 +266,20 @@ class OpenRouterGateway:
 
                     self._total_tokens += total_tokens
                     self._total_cost_usd += cost_usd
-                    GATEWAY_REQUESTS_TOTAL.labels(
-                        endpoint="chat", tier=tier.value, model=resolved_model, status="ok"
-                    ).inc()
                     if cost_usd > 0:
                         GATEWAY_COST_USD_TOTAL.labels(endpoint="chat", tier=tier.value).inc(
                             cost_usd
                         )
+
+                    if not content.strip():
+                        raise ValueError(
+                            f"Model '{resolved_model}' returned empty content "
+                            f"(completion_tokens={completion_tokens})"
+                        )
+
+                    GATEWAY_REQUESTS_TOTAL.labels(
+                        endpoint="chat", tier=tier.value, model=resolved_model, status="ok"
+                    ).inc()
 
                     return ChatResponse(
                         model=resolved_model,

@@ -301,7 +301,11 @@ def test_get_service_topology_returns_upstream_and_downstream_neighbors() -> Non
 
     tt_topo = toolkit.get_service_topology("tt", service="ts-train-service")
     assert tt_topo.system == "tt"
-    assert sorted(tt_topo.upstream_callers) == ["ts-basic-service", "ts-travel-service"]
+    assert sorted(tt_topo.upstream_callers) == [
+        "ts-basic-service",
+        "ts-travel-service",
+        "ts-travel2-service",
+    ]
     assert tt_topo.downstream_dependencies == []
 
     with pytest.raises(ValueError, match="Unsupported system"):
@@ -330,7 +334,7 @@ def test_query_trace_bottlenecks_preserves_downstream_leaf_when_filtered_by_upst
 
 
 @pytest.mark.unit
-def test_mcp_server_registers_all_five_read_only_tools_with_valid_schemas() -> None:
+def test_mcp_server_registers_all_seven_read_only_tools_with_valid_schemas() -> None:
     toolkit = DiagnosticToolkit(_FakeTelemetryRepository())
     server = create_mcp_server(toolkit)
 
@@ -351,8 +355,203 @@ def test_mcp_server_registers_all_five_read_only_tools_with_valid_schemas() -> N
         "search_incident_logs",
         "search_knowledge_base",
         "get_service_topology",
+        "correlate_incident_signals",
+        "evaluate_candidate_hypothesis",
     }
     for tool in tools:
         assert tool.description
         assert tool.input_schema.get("type") == "object"
         assert tool.output_schema is not None
+
+
+@pytest.mark.unit
+def test_correlate_incident_signals_classifies_grpc_unimplemented_as_code_not_cpu() -> None:
+    """Fast gRPC status=12 errors with low physical CPU must classify as code defect, not CPU."""
+    baselines = {
+        BaselineKey(system="ob", service="adservice", metric_name="cpu"): ServiceBaseline(
+            system="ob",
+            service="adservice",
+            metric_name="cpu",
+            mean=2.0,
+            std=0.2,
+            p50=2.0,
+            p95=2.3,
+            p99=2.5,
+            sample_count=100,
+            source_case_count=3,
+            source_case_ids=("train_1", "train_2", "train_3"),
+        ),
+    }
+    metrics = [
+        LiveMetricRow(
+            case_id="case_code",
+            system="ob",
+            ts=1700000100 + i,
+            service="adservice",
+            metrics={"cpu": 7.5},  # high z-score (~27.5) but low physical CPU utilization (< 15%)
+        )
+        for i in range(5)
+    ]
+    traces = [
+        LiveTraceRow(
+            case_id="case_code",
+            system="ob",
+            trace_id=f"t{i}",
+            span_id=f"s{i}",
+            parent_span_id="p0",
+            service_name="adservice",
+            operation_name="hipstershop.AdService/GetAds",
+            start_time_ms=1700000100000 + i * 100,
+            duration_ms=1.5,
+            status_code=12,
+        )
+        for i in range(15)
+    ]
+    toolkit = DiagnosticToolkit(
+        _FakeTelemetryRepository(baselines=baselines, metrics=metrics, traces=traces)
+    )
+
+    corr = toolkit.correlate_incident_signals("case_code", system="ob")
+    assert corr.top_suspect_service == "adservice"
+    assert corr.likely_fault_family == "code"
+    assert corr.likely_fault_candidates[0] in {"f1", "f2", "f3"}
+    assert "adservice" in corr.recommended_kb_query
+    assert "case_code" not in corr.recommended_kb_query
+
+    # Tool 7 must flag claiming CPU saturation + scale_replicas as a conflict and block memory writes.
+    bad_eval = toolkit.evaluate_candidate_hypothesis(
+        "case_code",
+        system="ob",
+        candidate_service="adservice",
+        candidate_fault="cpu",
+        proposed_action="scale_replicas",
+        target_service="adservice",
+        confidence=0.92,
+        correlation=corr,
+    )
+    assert bad_eval.verdict == "conflict"
+    assert bad_eval.safe_to_write_memory is False
+    assert any("code" in c.lower() or "cpu" in c.lower() for c in bad_eval.conflicts)
+
+    good_eval = toolkit.evaluate_candidate_hypothesis(
+        "case_code",
+        system="ob",
+        candidate_service="adservice",
+        candidate_fault="f3",
+        proposed_action="rollback_release",
+        target_service="adservice",
+        confidence=0.92,
+        correlation=corr,
+    )
+    assert good_eval.verdict == "aligned"
+    assert good_eval.safe_to_write_memory is True
+    assert good_eval.conflicts == []
+
+
+@pytest.mark.unit
+def test_correlate_incident_signals_maps_ui_login_503_to_ts_auth_service() -> None:
+    """Explicit HTTP 503 login failures in ts-ui-dashboard must map to ts-auth-service over stale latency."""
+    traces = [
+        # Stale latency blip 10 minutes earlier on an unrelated service
+        LiveTraceRow(
+            case_id="case_auth",
+            system="tt",
+            trace_id="t_old",
+            span_id="s_old",
+            parent_span_id="",
+            service_name="ts-price-service",
+            operation_name="GET /price",
+            start_time_ms=1700000000000,
+            duration_ms=420.0,
+            status_code=0,
+        ),
+    ]
+    logs = [
+        # Timestamp `.503` INFO line must NOT count as a 5xx error
+        LiveLogRow(
+            case_id="case_auth",
+            system="tt",
+            container_name="ts-price-service",
+            ts=1700000600,
+            message="2024-01-01 17:17:10.503  INFO 1 --- [http-nio] started request",
+        ),
+        *[
+            LiveLogRow(
+                case_id="case_auth",
+                system="tt",
+                container_name="ts-ui-dashboard",
+                ts=1700000600 + i,
+                message='10.0.0.1 - "POST /api/v1/users/login HTTP/1.1" 503 197',
+            )
+            for i in range(8)
+        ],
+    ]
+    toolkit = DiagnosticToolkit(_FakeTelemetryRepository(traces=traces, logs=logs))
+
+    corr = toolkit.correlate_incident_signals("case_auth", system="tt")
+    assert corr.top_suspect_service == "ts-auth-service"
+    assert corr.likely_fault_family == "code"
+    assert "ts-auth-service" in corr.recommended_kb_query
+
+
+@pytest.mark.unit
+def test_dual_signal_ambiguity_triggers_hitl_escalation_and_blocks_memory_write() -> None:
+    """Simultaneous CPU saturation + HTTP 503 login errors must trigger Tool 7 HITL escalation."""
+    baselines = {
+        BaselineKey(system="tt", service="ts-auth-service", metric_name="cpu"): ServiceBaseline(
+            system="tt",
+            service="ts-auth-service",
+            metric_name="cpu",
+            mean=5.0,
+            std=1.0,
+            p50=5.0,
+            p95=6.0,
+            p99=7.0,
+            sample_count=100,
+            source_case_count=3,
+            source_case_ids=("train_1", "train_2", "train_3"),
+        ),
+    }
+    metrics = [
+        LiveMetricRow(
+            case_id="case_ambig",
+            system="tt",
+            ts=1700000600 + i,
+            service="ts-auth-service",
+            metrics={"cpu": 78.6},  # physical CPU saturation (>15%, >5x baseline, z>7)
+        )
+        for i in range(5)
+    ]
+    logs = [
+        LiveLogRow(
+            case_id="case_ambig",
+            system="tt",
+            container_name="ts-ui-dashboard",
+            ts=1700000600 + i,
+            message='10.0.0.1 - "POST /api/v1/users/login HTTP/1.1" 503 197',
+        )
+        for i in range(8)
+    ]
+    toolkit = DiagnosticToolkit(
+        _FakeTelemetryRepository(baselines=baselines, metrics=metrics, logs=logs)
+    )
+
+    corr = toolkit.correlate_incident_signals("case_ambig", system="tt")
+    assert corr.top_suspect_service == "ts-auth-service"
+    assert set(corr.competing_fault_families) == {"resource", "code"}
+
+    eval_res = toolkit.evaluate_candidate_hypothesis(
+        "case_ambig",
+        system="tt",
+        candidate_service="ts-auth-service",
+        candidate_fault="cpu",
+        proposed_action="scale_replicas",
+        target_service="ts-auth-service",
+        confidence=0.90,
+        correlation=corr,
+    )
+    assert eval_res.recommend_hitl is True
+    assert eval_res.ambiguity_score >= 0.5
+    assert any("competing_fault_families" in r for r in eval_res.escalation_reasons)
+    assert "rollback_release" in eval_res.alternative_actions
+    assert eval_res.safe_to_write_memory is False

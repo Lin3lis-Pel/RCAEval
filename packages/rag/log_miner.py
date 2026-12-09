@@ -15,9 +15,11 @@ from drain3.template_miner_config import TemplateMinerConfig
 # Drain3 logs an INFO line on every miner initialization; silence it to keep CLI output readable.
 logging.getLogger("drain3").setLevel(logging.WARNING)
 
+# Require a non-dot delimiter before 5xx HTTP status codes so timestamp milliseconds like
+# `17:17:10.503 INFO` never match as HTTP 503 errors.
 ERROR_LOG_PATTERN = re.compile(
-    r"\b(?:error|warn|warning|fatal|exception|traceback|timeout|deadlineexceeded|unavailable|"
-    r"refused|failed|oomkilled|panic|segfault|500|502|503|504)\b",
+    r"(?:\b(?:error|warn|warning|fatal|exception|traceback|timeout|deadlineexceeded|unavailable|"
+    r"refused|failed|oomkilled|panic|segfault)\b|(?:^|[\s\"=:])(?:500|502|503|504)\b)",
     re.IGNORECASE,
 )
 
