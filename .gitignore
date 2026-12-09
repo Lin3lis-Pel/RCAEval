@@ -31,6 +31,7 @@ data/cache/
 
 # Notebooks & local EDA outputs
 .ipynb_checkpoints/
+docs/benchmarks/transcripts_*/
 
 # Frontend (Phase 7)
 frontend/node_modules/
