@@ -18,6 +18,24 @@ from typing import Any, Literal, Protocol
 import psycopg
 from pydantic import BaseModel, Field
 
+from packages.common.policies import (
+    CODE_GRPC_CODES as _CODE_GRPC_CODES,
+)
+from packages.common.policies import (
+    FAMILY_DEFAULT_ACTIONS as _FAMILY_DEFAULT_ACTIONS,
+)
+from packages.common.policies import (
+    FAULT_FAMILY_MAP as _FAULT_FAMILY_MAP,
+)
+from packages.common.policies import (
+    FAULT_TO_ACTION_NAMES as _FAULT_ACTION_MAP,
+)
+from packages.common.policies import (
+    GRPC_CODE_LABELS as _GRPC_CODE_LABELS,
+)
+from packages.common.policies import (
+    NETWORK_GRPC_CODES as _NETWORK_GRPC_CODES,
+)
 from packages.rag.log_miner import (
     ERROR_LOG_PATTERN,
     build_drain3_miner,
@@ -145,6 +163,8 @@ class MetricAnomalyItem(BaseModel):
     breach_count: int
     baseline_mean: float
     baseline_p99: float
+    baseline_ratio: float | None = None
+    p99_ratio: float | None = None
 
 
 class MetricAnomaliesResult(BaseModel):
@@ -290,6 +310,8 @@ class SignalCorrelationResult(BaseModel):
     likely_fault_candidates: list[str] = Field(default_factory=list)
     top_suspect_margin: float = 1.0
     competing_fault_families: list[str] = Field(default_factory=list)
+    modalities_present: list[str] = Field(default_factory=list)
+    missing_modalities: list[str] = Field(default_factory=list)
     diagnostic_findings: list[str] = Field(default_factory=list)
     recommended_kb_query: str = ""
     service_profiles: list[ServiceSignalProfile] = Field(default_factory=list)
@@ -311,61 +333,65 @@ class HypothesisEvaluationResult(BaseModel):
     safe_to_write_memory: bool = True
 
 
+class IncidentHypothesisAnalysisResult(BaseModel):
+    """Unified output of `analyze_incident_hypothesis` (6-tool MCP profile)."""
+
+    correlation: SignalCorrelationResult
+    evaluation: HypothesisEvaluationResult | None = None
+
+
 _GRPC_OP_SERVICE_RE = re.compile(r"(?:hipstershop\.)?([A-Za-z0-9_-]+Service)/", re.IGNORECASE)
 _HTTP_5XX_ENDPOINT_RE = re.compile(
     r'"(?:GET|POST|PUT|DELETE|PATCH)\s+([^\s"]+)\s+HTTP/[0-9.]+"\s+(50[0234])\b',
     re.IGNORECASE,
 )
-_GRPC_CODE_LABELS: dict[int, str] = {
-    2: "UNKNOWN (code_bug)",
-    3: "INVALID_ARGUMENT (code_bug)",
-    4: "DEADLINE_EXCEEDED (timeout/network_or_saturation)",
-    12: "UNIMPLEMENTED (code_bug)",
-    13: "INTERNAL (code_bug)",
-    14: "UNAVAILABLE (network_loss_or_crash)",
+_ENDPOINT_SEMANTIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "login": ("auth",),
+    "token": ("auth",),
+    "signin": ("auth",),
 }
-_CODE_GRPC_CODES = frozenset({2, 3, 12, 13})
-_NETWORK_GRPC_CODES = frozenset({4, 14})
-_ENDPOINT_SERVICE_HINTS: tuple[tuple[str, str], ...] = (
-    ("login", "ts-auth-service"),
-    ("auth", "ts-auth-service"),
-    ("token", "ts-auth-service"),
-    ("route", "ts-route-service"),
-    ("order", "ts-order-service"),
-    ("travel", "ts-travel-service"),
-    ("train", "ts-train-service"),
-    ("price", "ts-price-service"),
-    ("food", "ts-food-service"),
-    ("seat", "ts-seat-service"),
-)
-_FAULT_FAMILY_MAP: dict[str, str] = {
-    "cpu": "resource",
-    "mem": "resource",
-    "memory": "resource",
-    "disk": "resource",
-    "delay": "network",
-    "loss": "network",
-    "socket": "network",
-    "f1": "code",
-    "f2": "code",
-    "f3": "code",
-    "f4": "code",
-    "f5": "code",
-}
-_FAULT_ACTION_MAP: dict[str, tuple[str, ...]] = {
-    "cpu": ("scale_replicas", "restart_service"),
-    "mem": ("scale_replicas", "restart_service"),
-    "memory": ("scale_replicas", "restart_service"),
-    "disk": ("scale_replicas", "restart_service"),
-    "delay": ("apply_circuit_breaker", "restart_service"),
-    "loss": ("apply_circuit_breaker", "restart_service"),
-    "socket": ("apply_circuit_breaker", "restart_service"),
-    "f1": ("rollback_release",),
-    "f2": ("rollback_release",),
-    "f3": ("rollback_release",),
-    "f4": ("rollback_release",),
-    "f5": ("rollback_release",),
-}
+
+
+def _match_endpoint_to_service(endpoint: str, known_services: set[str], fallback: str) -> str:
+    """Map an HTTP 5xx URL path to a known service via weighted token overlap + auth aliases."""
+    tokens = [t for t in re.split(r"[^a-z0-9]+", endpoint.lower()) if len(t) >= 3]
+    # Later URL segments carry higher specificity (e.g., '/api/v1/users/login' -> 'login').
+    weighted_tokens: list[tuple[str, float]] = []
+    n_tok = max(1, len(tokens))
+    for idx, tok in enumerate(tokens):
+        weight = 1.0 + (idx / n_tok)
+        weighted_tokens.append((tok, weight))
+        for alias in _ENDPOINT_SEMANTIC_ALIASES.get(tok, ()):
+            weighted_tokens.append((alias, weight + 0.5))
+
+    best_service: str | None = None
+    best_score = 0.0
+    for svc in sorted(known_services):
+        stem_tokens = [
+            p
+            for p in re.split(r"[-_]+", svc.lower())
+            if p not in ("ts", "service", "svc", "ui", "dashboard") and len(p) >= 3
+        ]
+        if not stem_tokens:
+            continue
+        matched_weight = 0.0
+        matched_stems = 0
+        for st in stem_tokens:
+            best_tok_w = max(
+                (w for tok, w in weighted_tokens if st in tok or tok in st),
+                default=0.0,
+            )
+            if best_tok_w > 0.0:
+                matched_stems += 1
+                matched_weight += best_tok_w
+        if matched_stems > 0:
+            # Prefer services whose full stem matches (e.g. ts-auth-service 1/1 over ts-admin-user-service 1/2).
+            coverage = matched_stems / len(stem_tokens)
+            score = matched_weight * coverage
+            if score > best_score:
+                best_score = score
+                best_service = svc
+    return best_service or fallback
 
 
 # Static microservice dependency graphs matching `data/runbooks/*-topology.md`.
@@ -473,6 +499,30 @@ def upstream_callers_for_service(system: str, service: str) -> set[str]:
     """Return direct upstream caller services that depend on `service` in `system`."""
     graph = _SYSTEM_TOPOLOGIES.get(system.lower(), {})
     return {caller for caller, callees in graph.items() if service in callees}
+
+
+def edge_ingress_services(
+    system: str,
+    *,
+    observed_edges: Sequence[tuple[str, str]] = (),
+) -> set[str]:
+    """Infer edge ingress gateways from graph structure (callers with in_degree == 0)."""
+    graph = _SYSTEM_TOPOLOGIES.get(system.lower(), {})
+    callers: set[str] = set()
+    callees: set[str] = set()
+    for caller, targets in graph.items():
+        if targets:
+            callers.add(caller)
+            callees.update(targets)
+    for caller, callee in observed_edges:
+        if caller and callee and caller != callee:
+            callers.add(caller)
+            callees.add(callee)
+    ingress = callers - callees
+    # Include '-external' ingress variants if present alongside inferred root caller.
+    if "frontend" in ingress:
+        ingress.add("frontend-external")
+    return ingress
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -656,6 +706,8 @@ class _MetricAccumulator:
     breach_count: int
     baseline_mean: float
     baseline_p99: float
+    baseline_ratio: float | None = None
+    p99_ratio: float | None = None
 
 
 @dataclass
@@ -863,6 +915,12 @@ class DiagnosticToolkit:
                     breach_count=a.breach_count,
                     baseline_mean=round(a.baseline_mean, 4),
                     baseline_p99=round(a.baseline_p99, 4),
+                    baseline_ratio=(
+                        round(a.peak_value / a.baseline_mean, 2) if a.baseline_mean > 0 else None
+                    ),
+                    p99_ratio=(
+                        round(a.peak_value / a.baseline_p99, 2) if a.baseline_p99 > 0 else None
+                    ),
                 )
                 for a in ranked
             ],
@@ -1031,6 +1089,7 @@ class DiagnosticToolkit:
             system=system,
             collections=target_collections,
             top_k=max(1, top_k),
+            rerank=True,
         )
         return KnowledgeSearchResult(
             query=query,
@@ -1105,9 +1164,38 @@ class DiagnosticToolkit:
         known_svcs = known_services_for_system(norm_sys)
         known_lower = {s.lower(): s for s in known_svcs}
 
-        metric_res = metrics or self.query_metric_anomalies(case_id, system=norm_sys, top_k=15)
-        trace_res = traces or self.query_trace_bottlenecks(case_id, top_k=15)
-        log_res = logs or self.search_incident_logs(case_id, errors_only=True, top_k=15)
+        metric_res = (
+            metrics
+            if metrics is not None
+            else self.query_metric_anomalies(case_id, system=norm_sys, top_k=40)
+        )
+        trace_res = (
+            traces if traces is not None else self.query_trace_bottlenecks(case_id, top_k=15)
+        )
+        log_res = (
+            logs
+            if logs is not None
+            else self.search_incident_logs(case_id, errors_only=True, top_k=15)
+        )
+
+        # Track which telemetry modalities actually produced signal so partial-blindness cases
+        # raise ambiguity_score rather than silently over-trusting a single signal source.
+        modalities_present: list[str] = []
+        if metric_res.total_rows_scanned > 0 or metric_res.anomalies:
+            modalities_present.append("metrics")
+        if trace_res.total_spans_scanned > 0 or trace_res.error_chains:
+            modalities_present.append("traces")
+        if log_res.total_matched_lines > 0 or log_res.clusters:
+            modalities_present.append("logs")
+        missing_modalities = [
+            m for m in ("metrics", "traces", "logs") if m not in modalities_present
+        ]
+
+        observed_edges: list[tuple[str, str]] = []
+        for chain in trace_res.error_chains:
+            for a, b in zip(chain.path, chain.path[1:], strict=False):
+                observed_edges.append((a, b))
+        ingress_svcs = edge_ingress_services(norm_sys, observed_edges=observed_edges)
 
         profiles: dict[str, dict[str, Any]] = {}
 
@@ -1167,12 +1255,7 @@ class DiagnosticToolkit:
             http_match = _HTTP_5XX_ENDPOINT_RE.search(msg)
             if http_match:
                 endpoint = http_match.group(1)
-                ep_lower = endpoint.lower()
-                mapped_svc = cl.service
-                for kw, hint_svc in _ENDPOINT_SERVICE_HINTS:
-                    if kw in ep_lower and hint_svc in known_svcs:
-                        mapped_svc = hint_svc
-                        break
+                mapped_svc = _match_endpoint_to_service(endpoint, known_svcs, cl.service)
                 entry = _ensure(mapped_svc)
                 entry["http_5xx_count"] += cl.error_count
                 entry["http_5xx_endpoints"].add(endpoint)
@@ -1213,8 +1296,8 @@ class DiagnosticToolkit:
             elif "socket" in m_name:
                 sock_ratio = anom.peak_value / max(anom.baseline_mean, 1.0)
                 entry["socket_z"] = max(entry["socket_z"] or 0.0, anom.peak_z_score)
-                # Distinguish true socket exhaustion (>=2.5x baseline / >=8 sockets) from minor +2 bumps.
-                if anom.peak_value >= 8.0 and sock_ratio >= 2.5 and anom.peak_z_score >= 100.0:
+                # Distinguish true socket exhaustion (>=2.5x baseline / >=8 sockets) from minor bumps.
+                if anom.peak_value >= 8.0 and sock_ratio >= 2.5 and anom.peak_z_score >= 10.0:
                     entry["socket_saturated"] = True
             elif "latency-90" in m_name or "latency" in m_name:
                 entry["latency_p90_s"] = round(
@@ -1243,21 +1326,22 @@ class DiagnosticToolkit:
             )
 
             # Classify dominant physical mechanism for this service.
-            # Disk I/O surges fill Linux page cache (raising mem), so check disk before mem.
+            # Disk I/O surges fill Linux page cache and socket floods allocate kernel socket
+            # buffers (both raising container mem), so check disk and socket before mem.
             dominant = "none"
             score = 0.0
             if raw["disk_saturated"]:
                 dominant = "resource:disk_saturation"
                 score += 130.0
+            elif raw["socket_saturated"]:
+                dominant = "network:socket_exhaustion"
+                score += 128.0
             elif (
                 raw["mem_saturated"]
                 and not (has_net_grpc and lat >= 5.0)
                 and not raw["has_export_timeout"]
             ):
                 dominant = "resource:mem_saturation"
-                score += 125.0
-            elif raw["socket_saturated"]:
-                dominant = "network:socket_exhaustion"
                 score += 125.0
             elif raw["cpu_saturated"]:
                 dominant = "resource:cpu_saturation"
@@ -1284,8 +1368,8 @@ class DiagnosticToolkit:
                 dominant = "network:latency_delay"
                 score += 75.0 + min(30.0, lat * 5.0)
 
-            # Penalize edge ingress gateways (frontend/ts-ui-dashboard) when a downstream leaf has signal.
-            if svc in ("frontend", "frontend-external", "ts-ui-dashboard"):
+            # Penalize graph-inferred edge ingress gateways when a downstream leaf has signal.
+            if svc in ingress_svcs:
                 score *= 0.45
             if is_stale:
                 score *= 0.15
@@ -1326,9 +1410,7 @@ class DiagnosticToolkit:
                 (
                     sc
                     for sc, prof in scored_profiles[1:]
-                    if sc > 0.0
-                    and not prof.is_stale_pre_fault
-                    and prof.service not in ("frontend", "frontend-external", "ts-ui-dashboard")
+                    if sc > 0.0 and not prof.is_stale_pre_fault and prof.service not in ingress_svcs
                 ),
                 0.0,
             )
@@ -1443,9 +1525,17 @@ class DiagnosticToolkit:
         recommended_query = " ".join(dict.fromkeys(query_parts))
 
         if competing_families and top is not None:
+            extra_hint = (
+                " Active HTTP 5xx / gRPC code errors firing alongside a CPU/memory spike often "
+                "indicate a code regression spinning resources while rejecting requests — weigh "
+                "code bug (rollback_release) carefully against resource saturation."
+                if ("code" in competing_families and "resource" in competing_families)
+                else ""
+            )
             findings.append(
                 f"Ambiguity alert on {top.service}: competing fault families "
-                f"{competing_families} active simultaneously; escalate to HITL before auto-remediating."
+                f"{competing_families} active simultaneously; escalate to HITL before "
+                f"auto-remediating.{extra_hint}"
             )
 
         return SignalCorrelationResult(
@@ -1456,6 +1546,8 @@ class DiagnosticToolkit:
             likely_fault_candidates=likely_faults,
             top_suspect_margin=top_margin,
             competing_fault_families=competing_families,
+            modalities_present=modalities_present,
+            missing_modalities=missing_modalities,
             diagnostic_findings=findings,
             recommended_kb_query=recommended_query,
             service_profiles=top_profiles,
@@ -1570,11 +1662,6 @@ class DiagnosticToolkit:
         ambiguity_score = 0.0
         escalation_reasons: list[str] = []
         alternative_actions: list[str] = []
-        family_default_actions: dict[str, tuple[str, ...]] = {
-            "code": ("rollback_release",),
-            "resource": ("scale_replicas", "restart_service"),
-            "network": ("apply_circuit_breaker", "adjust_rate_limit"),
-        }
 
         if len(corr.competing_fault_families) >= 2 and cand_svc == top_svc:
             ambiguity_score += 0.55
@@ -1585,9 +1672,15 @@ class DiagnosticToolkit:
                 "between competing remediation mechanisms."
             )
             for fam in corr.competing_fault_families:
-                for alt in family_default_actions.get(fam, ()):
+                for alt in _FAMILY_DEFAULT_ACTIONS.get(fam, ()):
                     if alt != proposed_action and alt not in alternative_actions:
                         alternative_actions.append(alt)
+
+        if corr.missing_modalities and len(corr.modalities_present) <= 1:
+            ambiguity_score += 0.25
+            warnings.append(
+                f"Limited telemetry visibility (missing modalities: {corr.missing_modalities})."
+            )
 
         if corr.top_suspect_margin < 0.20 and len(corr.service_profiles) >= 2:
             ambiguity_score += 0.35
@@ -1626,3 +1719,41 @@ class DiagnosticToolkit:
                 verdict == "aligned" and confidence >= 0.75 and not recommend_hitl
             ),
         )
+
+    def analyze_incident_hypothesis(
+        self,
+        case_id: str,
+        *,
+        system: str,
+        candidate_service: str | None = None,
+        candidate_fault: str | None = None,
+        proposed_action: str | None = None,
+        target_service: str | None = None,
+        confidence: float = 0.8,
+        metrics: MetricAnomaliesResult | None = None,
+        traces: TraceBottlenecksResult | None = None,
+        logs: IncidentLogsResult | None = None,
+        correlation: SignalCorrelationResult | None = None,
+    ) -> IncidentHypothesisAnalysisResult:
+        """Unified 6th MCP tool combining signal correlation and optional hypothesis evaluation.
+
+        When called without candidate fields, returns the cross-modality `SignalCorrelationResult`.
+        When `candidate_service`, `candidate_fault`, and `proposed_action` are provided, also runs
+        deterministic contradiction + ambiguity HITL evaluation against the correlation snapshot.
+        """
+        corr = correlation or self.correlate_incident_signals(
+            case_id, system=system, metrics=metrics, traces=traces, logs=logs
+        )
+        evaluation: HypothesisEvaluationResult | None = None
+        if candidate_service and candidate_fault and proposed_action:
+            evaluation = self.evaluate_candidate_hypothesis(
+                case_id,
+                system=system,
+                candidate_service=candidate_service,
+                candidate_fault=candidate_fault,
+                proposed_action=proposed_action,
+                target_service=target_service or candidate_service,
+                confidence=confidence,
+                correlation=corr,
+            )
+        return IncidentHypothesisAnalysisResult(correlation=corr, evaluation=evaluation)

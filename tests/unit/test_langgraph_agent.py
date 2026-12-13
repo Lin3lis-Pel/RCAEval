@@ -645,10 +645,10 @@ def test_triage_filters_hallucinated_services_and_records_stage_timings() -> Non
         "search_incident_logs",
         "search_knowledge_base",
         "get_service_topology",
-        "correlate_incident_signals",
-        "evaluate_candidate_hypothesis",
     }.issubset(invoked_tools)
     assert all("stage_ms" in e.payload for e in investigate_evs)
+    assert any(e.stage == "correlate" and "stage_ms" in e.payload for e in outcome.events)
+    assert any(e.stage == "verify_hypothesis" and "stage_ms" in e.payload for e in outcome.events)
 
 
 @pytest.mark.unit
@@ -946,8 +946,8 @@ def test_telemetry_first_rag_and_tool7_self_correction_loop() -> None:
     kb_ev = next(e for e in outcome.events if e.tool_name == "search_knowledge_base")
     assert "emailservice" in str(kb_ev.payload.get("args", {}).get("query", "")).lower()
 
-    # Tool 7 fired twice: first with verdict="conflict", then after self-correction with verdict="aligned".
-    eval_evs = [e for e in outcome.events if e.tool_name == "evaluate_candidate_hypothesis"]
+    # Hypothesis verifier fired twice: first with verdict="conflict", then after self-correction with verdict="aligned".
+    eval_evs = [e for e in outcome.events if e.stage == "verify_hypothesis"]
     assert len(eval_evs) == 2
     assert eval_evs[0].payload["verdict"] == "conflict"
     assert eval_evs[0].payload["safe_to_write_memory"] is False
@@ -956,6 +956,66 @@ def test_telemetry_first_rag_and_tool7_self_correction_loop() -> None:
     assert outcome.report.fault_category == "cpu"
     assert outcome.proposal is not None
     assert outcome.proposal.action_type == ActionType.SCALE_REPLICAS
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("profile", ["lean_5", "unified_6", "legacy_7"])
+def test_all_tool_profiles_avoid_duplicate_db_queries_on_first_iteration(profile: str) -> None:
+    """Correlation must reuse Phase-1a cached telemetry so each DB table is queried once."""
+    call_counts = {"metrics": 0, "traces": 0, "logs": 0}
+
+    class _CountingRepo(_FakeRepo):
+        def fetch_live_metrics(self, *args: Any, **kwargs: Any) -> Any:
+            call_counts["metrics"] += 1
+            return super().fetch_live_metrics(*args, **kwargs)
+
+        def fetch_live_traces(self, *args: Any, **kwargs: Any) -> Any:
+            call_counts["traces"] += 1
+            return super().fetch_live_traces(*args, **kwargs)
+
+        def fetch_live_logs(self, *args: Any, **kwargs: Any) -> Any:
+            call_counts["logs"] += 1
+            return super().fetch_live_logs(*args, **kwargs)
+
+    toolkit = DiagnosticToolkit(repository=_CountingRepo(), retriever=_FakeKB())
+    gateway = _ScriptedGateway(
+        [
+            json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice cpu"}),
+            json.dumps(
+                {
+                    "decision": "conclude",
+                    "root_cause_service": "emailservice",
+                    "fault_category": "cpu",
+                    "confidence": 0.92,
+                    "summary": "emailservice CPU saturation.",
+                    "remediation_steps": ["Scale replicas."],
+                    "evidence_citations": [
+                        {
+                            "source_type": "metric",
+                            "service": "emailservice",
+                            "identifier": "cpu",
+                            "timestamp": 1705595484,
+                            "snippet": "cpu=96.5",
+                        }
+                    ],
+                    "proposed_action": {
+                        "action_type": "scale_replicas",
+                        "target_service": "emailservice",
+                        "parameters": {"replicas": 3, "previous_replicas": 1},
+                        "rationale": "Scale saturated service.",
+                    },
+                }
+            ),
+        ]
+    )
+    agent = RCAAgentOrchestrator(
+        toolkit=toolkit,
+        gateway=gateway,
+        tool_profile=profile,  # type: ignore[arg-type]
+    )
+    outcome = agent.investigate(_sample_alert(), auto_dry_run=True)
+    assert outcome.report.root_cause_service == "emailservice"
+    assert call_counts == {"metrics": 1, "traces": 1, "logs": 1}
 
 
 @pytest.mark.unit
@@ -1031,3 +1091,76 @@ def test_tiered_autonomy_escalates_to_hitl_when_tool7_detects_competing_signals(
     assert gate_ev.payload["hitl_recommended"] is True
     assert any("competing_fault_families" in r for r in gate_ev.payload["escalation_reasons"])
     assert "rollback_release" in gate_ev.payload["alternative_actions"]
+
+
+@pytest.mark.unit
+def test_smart_model_escalation_routes_clean_to_reasoning_and_ambiguous_to_escalation() -> None:
+    """Clean single-signal cases stay on budget REASONING; dual-signal ambiguity escalates."""
+    from services.mcp_server.tools import LiveLogRow
+
+    clean_payloads = [
+        json.dumps({"suspected_services": ["emailservice"], "kb_query": "emailservice cpu"}),
+        json.dumps(
+            {
+                "decision": "conclude",
+                "root_cause_service": "emailservice",
+                "fault_category": "cpu",
+                "confidence": 0.94,
+                "summary": "emailservice CPU saturation.",
+                "remediation_steps": ["Scale replicas."],
+                "evidence_citations": [
+                    {
+                        "source_type": "metric",
+                        "service": "emailservice",
+                        "identifier": "cpu",
+                        "timestamp": 1705595484,
+                        "snippet": "cpu=96.5",
+                    }
+                ],
+                "proposed_action": {
+                    "action_type": "scale_replicas",
+                    "target_service": "emailservice",
+                    "parameters": {"replicas": 3, "previous_replicas": 1},
+                    "rationale": "Scale saturated service.",
+                },
+            }
+        ),
+    ]
+
+    # 1. Clean case (single service CPU spike) -> stays on ModelTier.REASONING.
+    clean_gw = _ScriptedGateway(list(clean_payloads))
+    clean_agent = RCAAgentOrchestrator(
+        toolkit=DiagnosticToolkit(repository=_FakeRepo(), retriever=_FakeKB()),
+        gateway=clean_gw,
+        enable_model_escalation=True,
+    )
+    clean_out = clean_agent.investigate(_sample_alert(), auto_dry_run=True)
+    assert clean_gw.calls == [ModelTier.FAST, ModelTier.REASONING]
+    clean_hyp = next(e for e in clean_out.events if e.stage == "hypothesize")
+    assert clean_hyp.payload["escalated_model"] is False
+
+    # 2. Ambiguous dual-signal case (CPU saturation + 503 errors) -> escalates to ModelTier.ESCALATION.
+    class _DualSignalRepo(_FakeRepo):
+        def fetch_live_logs(self, case_id: str, **_: Any) -> list[LiveLogRow]:
+            return [
+                LiveLogRow(
+                    case_id=case_id,
+                    system="ob",
+                    container_name="emailservice",
+                    ts=1705595484 + i,
+                    message='10.0.0.1 - "POST /send HTTP/1.1" 503 128',
+                )
+                for i in range(6)
+            ]
+
+    ambig_gw = _ScriptedGateway(list(clean_payloads))
+    ambig_agent = RCAAgentOrchestrator(
+        toolkit=DiagnosticToolkit(repository=_DualSignalRepo(), retriever=_FakeKB()),
+        gateway=ambig_gw,
+        enable_model_escalation=True,
+    )
+    ambig_out = ambig_agent.investigate(_sample_alert(), auto_dry_run=True)
+    assert ambig_gw.calls == [ModelTier.FAST, ModelTier.ESCALATION]
+    ambig_hyp = next(e for e in ambig_out.events if e.stage == "hypothesize")
+    assert ambig_hyp.payload["escalated_model"] is True
+    assert any("competing_families" in t for t in ambig_hyp.payload["escalation_triggers"])

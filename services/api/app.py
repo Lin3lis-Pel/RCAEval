@@ -14,8 +14,15 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from packages.common.config import Settings, get_settings
 from packages.common.schemas import IncidentAlertData
-from packages.gateway.client import GatewayConfig, OpenRouterGateway
+from packages.gateway.client import GatewayConfig, OpenRouterGateway, is_configured_api_key
+from packages.rag.embedder import Embedder, OpenRouterEmbedder
 from services.api.agent.graph import InvestigationOutcome, RCAAgentOrchestrator
+from services.api.checkpointer import PostgresCheckpointSaver
+from services.api.kb_promoter import (
+    KBPromotionStore,
+    PostgresKBPromotionStore,
+    promote_approved_kb_drafts,
+)
 from services.api.repository import AgentRepository, PostgresAgentRepository
 from services.api.schemas import (
     DECISION_TO_PROPOSAL_STATUS,
@@ -299,6 +306,8 @@ def create_app(
     *,
     repository: AgentRepository,
     orchestrator: RCAAgentOrchestrator,
+    promotion_store: KBPromotionStore | None = None,
+    promotion_embedder: Embedder | None = None,
 ) -> FastAPI:
     """Build the FastAPI application bound to injected repository and orchestrator seams."""
     coordinator = InvestigationCoordinator(repository=repository, orchestrator=orchestrator)
@@ -423,6 +432,22 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/kb-drafts/promote")
+    def promote_kb_drafts(actor: str = "sre-operator", limit: int = 50) -> dict[str, Any]:
+        if promotion_store is None:
+            raise HTTPException(status_code=501, detail="KB draft promotion store not configured")
+        report = promote_approved_kb_drafts(
+            promotion_store,
+            embedder=promotion_embedder,
+            actor=actor,
+            limit=limit,
+        )
+        return {
+            "promoted_draft_ids": report.promoted_draft_ids,
+            "skipped_unverified_ids": report.skipped_unverified_ids,
+            "embedded_count": report.embedded_count,
+        }
+
     return app
 
 
@@ -444,16 +469,34 @@ def build_default_app(settings: Settings | None = None) -> FastAPI:
         base_url=base_gw_cfg.base_url,
         model_fast=base_gw_cfg.model_fast,
         model_reasoning=base_gw_cfg.model_reasoning,
+        model_escalation=base_gw_cfg.model_escalation,
         model_judge=base_gw_cfg.model_judge,
         max_cost_usd=max(5.0, cfg.max_cost_usd * 20.0),
         embedding_model=base_gw_cfg.embedding_model,
         embedding_dimensions=base_gw_cfg.embedding_dimensions,
     )
     gateway = OpenRouterGateway(server_gw_cfg)
+    embedder: Embedder | None = None
+    if is_configured_api_key(cfg.openrouter_api_key.get_secret_value()):
+        embedder = OpenRouterEmbedder(
+            model=cfg.embedding_model,
+            dimensions=cfg.embedding_dimensions,
+            gateway=gateway,
+        )
+    checkpointer = PostgresCheckpointSaver(cfg.postgres_dsn)
     orchestrator = RCAAgentOrchestrator(
         toolkit=toolkit,
         gateway=gateway,
         max_incident_cost_usd=cfg.max_cost_usd,
+        tool_profile="unified_6",
+        enable_model_escalation=cfg.enable_model_escalation,
+        checkpointer=checkpointer,
         recent_proposals_provider=repo.list_recent_proposals_for_target,
     )
-    return create_app(repository=repo, orchestrator=orchestrator)
+    promotion_store = PostgresKBPromotionStore(cfg.postgres_dsn)
+    return create_app(
+        repository=repo,
+        orchestrator=orchestrator,
+        promotion_store=promotion_store,
+        promotion_embedder=embedder,
+    )

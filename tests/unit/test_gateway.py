@@ -251,3 +251,12 @@ def test_gateway_embed_redacts_pii_shares_budget_and_handles_400_dimensions_fall
     # Subsequent chat OR embed call must be blocked by the shared USD cap.
     with pytest.raises(BudgetExceededError):
         gateway.embed(["second batch"], request_delay_seconds=0.0)
+
+
+@pytest.mark.unit
+def test_escalation_tier_routes_to_escalation_model_with_reasoning_fallback() -> None:
+    gateway = OpenRouterGateway(_make_config(), max_retries=0, backoff_seconds=0.0)
+    chain = gateway._fallback_chain(ModelTier.ESCALATION)
+    assert chain[0] == "google/gemini-3.8-flash"
+    assert chain[1] == "deepseek/deepseek-v4.1-flash-1017"
+    assert chain[2] == "xiaomi/mimo-v2.6-flash"

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
+import psycopg
 import structlog
 
 from packages.rag.embedder import Embedder
@@ -85,6 +86,27 @@ def index_training_knowledge(
     )
     postmortem_vecs = embedder.embed_texts([pm.summary for pm in postmortems])
     postmortems_count = upsert_historical_postmortems(dsn, postmortems, postmortem_vecs)
+
+    # Prune any held-out `manifest.test_cases` lingering from a prior split profile (e.g. dev -> full)
+    # without disturbing unrelated systems or synthetic integration-test namespaces.
+    if manifest.test_cases:
+        with psycopg.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                DELETE FROM historical_postmortems
+                WHERE case_id NOT LIKE %s
+                  AND case_id = ANY(%s)
+                """,
+                ("promoted_%", list(manifest.test_cases)),
+            )
+            cur.execute(
+                """
+                DELETE FROM service_baselines
+                WHERE source_case_ids && %s::text[]
+                """,
+                (list(manifest.test_cases),),
+            )
+            conn.commit()
 
     meta_by_case = cases_df.set_index("case")[["system"]].to_dict("index")
     raw_templates: list[LogTemplateRecord] = []
