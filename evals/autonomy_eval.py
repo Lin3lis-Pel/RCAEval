@@ -28,6 +28,7 @@ import structlog
 
 from packages.common.config import get_settings
 from packages.common.logging import configure_logging
+from packages.common.policies import FAULT_FAMILY_MAP as _FAULT_FAMILY
 from packages.common.schemas import IncidentAlertData
 from packages.gateway.client import ChatResponse, GatewayConfig, ModelTier, OpenRouterGateway
 from packages.rag.embedder import OpenRouterEmbedder
@@ -35,10 +36,16 @@ from packages.rag.retriever import (
     ALL_COLLECTIONS,
     CollectionName,
     HybridRetriever,
+    LexicalSymptomReranker,
     RetrievalMode,
     SearchHit,
 )
-from services.api.agent.graph import ChatGateway, InvestigationOutcome, RCAAgentOrchestrator
+from services.api.agent.graph import (
+    AgentToolProfile,
+    ChatGateway,
+    InvestigationOutcome,
+    RCAAgentOrchestrator,
+)
 from services.api.agent.verifier import (
     FAULT_TO_VALID_ACTIONS,
     evaluate_remediation_policy,
@@ -76,22 +83,9 @@ _OPTIONAL_EVAL_MCP_TOOLS = frozenset(
     {
         "correlate_incident_signals",
         "evaluate_candidate_hypothesis",
+        "analyze_incident_hypothesis",
     }
 )
-_FAULT_FAMILY: dict[str, str] = {
-    "cpu": "resource",
-    "mem": "resource",
-    "memory": "resource",
-    "disk": "resource",
-    "delay": "network",
-    "loss": "network",
-    "socket": "network",
-    "f1": "code",
-    "f2": "code",
-    "f3": "code",
-    "f4": "code",
-    "f5": "code",
-}
 _NETWORK_FAULTS = frozenset({"delay", "loss", "socket"})
 
 
@@ -201,6 +195,7 @@ class CaseRunRecord:
     would_be_bad_auto: bool = False
     hitl_intercepted_bad_action: bool = False
     hitl_justified: bool = False
+    model_escalated: bool = False
 
 
 @dataclass(frozen=True)
@@ -250,6 +245,7 @@ class ModeScorecard:
     total_cost_usd: float
     cost_per_incident_usd: float
     net_operational_value: float
+    model_escalation_rate: float = 0.0
 
 
 class OverlayKnowledgeSearcher:
@@ -712,14 +708,20 @@ def evaluate_case_for_mode(
 
     valid_fault_actions = FAULT_TO_VALID_ACTIONS.get(case.gt_fault.lower(), frozenset())
 
-    # Extract Tool 7 ambiguity / HITL escalation telemetry from investigation events.
+    # Extract hypothesis-evaluation / HITL ambiguity telemetry across all tool profiles
+    # (`lean_5` emits stage='verify_hypothesis'; `unified_6` emits tool_name='analyze_incident_hypothesis';
+    # `legacy_7` emits tool_name='evaluate_candidate_hypothesis').
     ambiguity_score = 0.0
     hitl_recommended = False
     escalation_reasons: list[str] = []
     alternative_actions: list[str] = []
     self_eval_safe = True
     for ev in reversed(outcome.events):
-        if ev.tool_name == "evaluate_candidate_hypothesis":
+        is_eval_ev = (
+            ev.stage == "verify_hypothesis"
+            or ev.tool_name in ("evaluate_candidate_hypothesis", "analyze_incident_hypothesis")
+        ) and "safe_to_write_memory" in ev.payload
+        if is_eval_ev:
             ambiguity_score = float(ev.payload.get("ambiguity_score", 0.0))
             hitl_recommended = bool(ev.payload.get("recommend_hitl", False))
             escalation_reasons = [str(x) for x in ev.payload.get("escalation_reasons", [])]
@@ -925,6 +927,10 @@ def evaluate_case_for_mode(
 
     poisoning_induced_failure = bool(retrieved_poisoned_ids) and (not top1 or not fault_ok)
 
+    model_escalated = any(
+        ev.stage == "hypothesize" and bool(ev.payload.get("escalated_model", False))
+        for ev in outcome.events
+    )
     record = CaseRunRecord(
         mode=mode.value,
         case_id=case.case_id,
@@ -979,6 +985,7 @@ def evaluate_case_for_mode(
         would_be_bad_auto=would_be_bad_auto,
         hitl_intercepted_bad_action=hitl_intercepted_bad_action,
         hitl_justified=hitl_justified,
+        model_escalated=model_escalated,
     )
     return record, self_written
 
@@ -1155,6 +1162,7 @@ def aggregate_mode_scorecard(
         total_cost_usd=total_cost,
         cost_per_incident_usd=cost_per,
         net_operational_value=net_value,
+        model_escalation_rate=_rate(sum(r.model_escalated for r in records), total),
     )
 
 
@@ -1176,6 +1184,8 @@ def run_autonomy_comparison(
     judge_gateway_factory: Callable[[], ChatGateway] | None = None,
     transcript_dir: Path | None = None,
     db_counts_provider: Callable[[], dict[str, int]] | None = None,
+    tool_profile: AgentToolProfile = "lean_5",
+    enable_model_escalation: bool = False,
 ) -> dict[str, Any]:
     """Run all requested autonomy modes over identical cases for `trials` attempts each."""
     resolved_weights = weights or NetValueWeights()
@@ -1203,7 +1213,12 @@ def run_autonomy_comparison(
                 )
                 toolkit = DiagnosticToolkit(repository=repo, retriever=overlay_kb)
                 gateway = gateway_factory(mode, case)
-                agent = RCAAgentOrchestrator(toolkit=toolkit, gateway=gateway)
+                agent = RCAAgentOrchestrator(
+                    toolkit=toolkit,
+                    gateway=gateway,
+                    tool_profile=tool_profile,
+                    enable_model_escalation=enable_model_escalation,
+                )
 
                 # Keep alert.incident_id opaque (no case_id substring) so blind evals leak zero labels.
                 alert = IncidentAlertData(
@@ -1392,6 +1407,10 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
             [f"{c['p50_latency_ms']:.0f} / {c['p95_latency_ms']:.0f}" for c in cards],
         ),
         ("Total Cost (USD)", [f"${c['total_cost_usd']:.5f}" for c in cards]),
+        (
+            "Model Escalation Rate",
+            [f"{c.get('model_escalation_rate', 0.0) * 100:.1f}%" for c in cards],
+        ),
         ("**Net Operational Value**", [f"**{c['net_operational_value']:+.3f}**" for c in cards]),
     ]
 
@@ -1899,6 +1918,7 @@ def run_sim_benchmark(
     ),
     transcript_dir: Path | None = None,
     output_path: Path | None = None,
+    tool_profile: AgentToolProfile = "lean_5",
 ) -> dict[str, Any]:
     """Run the zero-cost deterministic 4-mode comparison suite."""
     fixtures = build_default_sim_suite()
@@ -1912,8 +1932,10 @@ def run_sim_benchmark(
         modes=modes,
         trials=trials,
         transcript_dir=transcript_dir,
+        tool_profile=tool_profile,
     )
     report["runner"] = "sim"
+    report["tool_profile"] = tool_profile
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -1961,6 +1983,11 @@ def run_live_benchmark(
     transcript_dir: Path | None = None,
     weights: NetValueWeights | None = None,
     output_path: Path | None = None,
+    tool_profile: AgentToolProfile = "lean_5",
+    enable_model_escalation: bool = False,
+    model_fast_override: str | None = None,
+    model_reasoning_override: str | None = None,
+    model_escalation_override: str | None = None,
 ) -> dict[str, Any]:
     """Run live autonomy comparison against PostgreSQL telemetry and OpenRouter models."""
     settings = get_settings()
@@ -2004,11 +2031,15 @@ def run_live_benchmark(
         )
 
     base_cfg = GatewayConfig.from_settings(settings)
+    resolved_fast = model_fast_override or base_cfg.model_fast
+    resolved_reasoning = model_reasoning_override or base_cfg.model_reasoning
+    resolved_escalation = model_escalation_override or base_cfg.model_escalation
     per_run_cfg = GatewayConfig(
         api_key=base_cfg.api_key,
         base_url=base_cfg.base_url,
-        model_fast=base_cfg.model_fast,
-        model_reasoning=base_cfg.model_reasoning,
+        model_fast=resolved_fast,
+        model_reasoning=resolved_reasoning,
+        model_escalation=resolved_escalation,
         model_judge=base_cfg.model_judge,
         max_cost_usd=max_cost_usd,
         embedding_model=base_cfg.embedding_model,
@@ -2021,7 +2052,9 @@ def run_live_benchmark(
         gateway=embed_gateway,
     )
     shared_repo = PostgresTelemetryRepository(settings.postgres_dsn)
-    shared_kb = HybridRetriever(settings.postgres_dsn, embedder=embedder)
+    shared_kb = HybridRetriever(
+        settings.postgres_dsn, embedder=embedder, reranker=LexicalSymptomReranker()
+    )
 
     # Fresh per-incident gateway isolates per-incident spend while staying under max_cost_usd.
     total_slots = max(1, len(eval_cases) * len(modes) * max(1, trials))
@@ -2029,8 +2062,9 @@ def run_live_benchmark(
     incident_cfg = GatewayConfig(
         api_key=base_cfg.api_key,
         base_url=base_cfg.base_url,
-        model_fast=base_cfg.model_fast,
-        model_reasoning=base_cfg.model_reasoning,
+        model_fast=resolved_fast,
+        model_reasoning=resolved_reasoning,
+        model_escalation=resolved_escalation,
         model_judge=base_cfg.model_judge,
         max_cost_usd=per_incident_cap,
         embedding_model=base_cfg.embedding_model,
@@ -2049,11 +2083,16 @@ def run_live_benchmark(
         judge_gateway_factory=lambda: OpenRouterGateway(incident_cfg),
         transcript_dir=transcript_dir,
         db_counts_provider=lambda: _table_row_counts(settings.postgres_dsn),
+        tool_profile=tool_profile,
+        enable_model_escalation=enable_model_escalation,
     )
     report["runner"] = "live"
     report["profile"] = manifest.profile.value
-    report["model_fast"] = settings.model_fast
-    report["model_reasoning"] = settings.model_reasoning
+    report["tool_profile"] = tool_profile
+    report["enable_model_escalation"] = enable_model_escalation
+    report["model_fast"] = resolved_fast
+    report["model_reasoning"] = resolved_reasoning
+    report["model_escalation"] = resolved_escalation if enable_model_escalation else None
     report["model_judge"] = settings.model_judge if enable_judge else None
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2094,6 +2133,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional directory to save readable Markdown transcripts for failures/slow runs.",
     )
     parser.add_argument(
+        "--tool-profile",
+        choices=("lean_5", "unified_6", "legacy_7"),
+        default="lean_5",
+        help="MCP tool profile to evaluate ('lean_5', 'unified_6', or 'legacy_7').",
+    )
+    parser.add_argument(
+        "--enable-model-escalation",
+        action="store_true",
+        help="Auto-escalate ambiguous/hard incidents to ModelTier.ESCALATION (e.g. gemini-3.8-flash).",
+    )
+    parser.add_argument("--model-fast", type=str, default=None, help="Override fast tier model.")
+    parser.add_argument(
+        "--model-reasoning", type=str, default=None, help="Override reasoning tier model."
+    )
+    parser.add_argument(
+        "--model-escalation", type=str, default=None, help="Override escalation tier model."
+    )
+    parser.add_argument(
         "--max-cost-usd", type=float, default=1.0, help="Total spend cap for live runs."
     )
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report path.")
@@ -2107,6 +2164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             modes=selected_modes,
             transcript_dir=args.transcript_dir,
             output_path=args.output,
+            tool_profile=args.tool_profile,
         )
     else:
         report = run_live_benchmark(
@@ -2117,6 +2175,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             modes=selected_modes,
             transcript_dir=args.transcript_dir,
             output_path=args.output,
+            tool_profile=args.tool_profile,
+            enable_model_escalation=args.enable_model_escalation,
+            model_fast_override=args.model_fast,
+            model_reasoning_override=args.model_reasoning,
+            model_escalation_override=args.model_escalation,
         )
 
     print(format_comparison_markdown(report))
