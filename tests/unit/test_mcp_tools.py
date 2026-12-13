@@ -334,34 +334,53 @@ def test_query_trace_bottlenecks_preserves_downstream_leaf_when_filtered_by_upst
 
 
 @pytest.mark.unit
-def test_mcp_server_registers_all_seven_read_only_tools_with_valid_schemas() -> None:
+def test_mcp_server_registers_lean5_unified6_and_legacy7_profiles() -> None:
     toolkit = DiagnosticToolkit(_FakeTelemetryRepository())
-    server = create_mcp_server(toolkit)
 
-    # `list_tools()` performs pure in-memory schema introspection with no I/O suspension.
-    coro = server.list_tools()
-    try:
-        coro.send(None)
-    except StopIteration as stop:
-        tools = stop.value
-    else:
-        coro.close()
-        raise AssertionError("Expected MCPServer.list_tools() to complete synchronously")
+    def _tool_names(profile: str) -> set[str]:
+        server = create_mcp_server(toolkit, profile=profile)  # type: ignore[arg-type]
+        coro = server.list_tools()
+        try:
+            coro.send(None)
+        except StopIteration as stop:
+            tools = stop.value
+        else:
+            coro.close()
+            raise AssertionError("Expected MCPServer.list_tools() to complete synchronously")
+        for tool in tools:
+            assert tool.description
+            assert tool.input_schema.get("type") == "object"
+            assert tool.output_schema is not None
+        return {tool.name for tool in tools}
 
-    names = {tool.name for tool in tools}
-    assert names == {
+    core = {
         "query_metric_anomalies",
         "query_trace_bottlenecks",
         "search_incident_logs",
         "search_knowledge_base",
         "get_service_topology",
+    }
+    assert _tool_names("lean_5") == core
+    assert _tool_names("unified_6") == core | {"analyze_incident_hypothesis"}
+    assert _tool_names("legacy_7") == core | {
         "correlate_incident_signals",
         "evaluate_candidate_hypothesis",
     }
-    for tool in tools:
-        assert tool.description
-        assert tool.input_schema.get("type") == "object"
-        assert tool.output_schema is not None
+
+
+@pytest.mark.unit
+def test_edge_ingress_services_inferred_from_topology_graph() -> None:
+    from services.mcp_server.tools import edge_ingress_services
+
+    assert "frontend" in edge_ingress_services("ob")
+    assert "emailservice" not in edge_ingress_services("ob")
+    assert "ts-ui-dashboard" in edge_ingress_services("tt")
+    assert "ts-auth-service" not in edge_ingress_services("tt")
+    # Also infers unknown ingress services from observed trace edges alone.
+    inferred = edge_ingress_services(
+        "custom", observed_edges=[("api-gateway", "orders"), ("orders", "payments")]
+    )
+    assert inferred == {"api-gateway"}
 
 
 @pytest.mark.unit

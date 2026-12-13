@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from packages.common.policies import FAULT_TO_ACTION_NAMES
 from services.api.schemas import (
     ActionType,
     EvidenceCitation,
@@ -30,20 +31,10 @@ from services.mcp_server.tools import (
     upstream_callers_for_service,
 )
 
-# Maps RCAEval fault labels to remediation classes that resolve the underlying fault mechanism.
+# Derived from the single policy source of truth in `packages/common/policies.py`.
 FAULT_TO_VALID_ACTIONS: dict[str, frozenset[ActionType]] = {
-    "cpu": frozenset({ActionType.SCALE_REPLICAS, ActionType.RESTART_SERVICE}),
-    "mem": frozenset({ActionType.SCALE_REPLICAS, ActionType.RESTART_SERVICE}),
-    "memory": frozenset({ActionType.SCALE_REPLICAS, ActionType.RESTART_SERVICE}),
-    "disk": frozenset({ActionType.SCALE_REPLICAS, ActionType.RESTART_SERVICE}),
-    "delay": frozenset({ActionType.APPLY_CIRCUIT_BREAKER, ActionType.RESTART_SERVICE}),
-    "loss": frozenset({ActionType.APPLY_CIRCUIT_BREAKER, ActionType.RESTART_SERVICE}),
-    "socket": frozenset({ActionType.APPLY_CIRCUIT_BREAKER, ActionType.RESTART_SERVICE}),
-    "f1": frozenset({ActionType.ROLLBACK_RELEASE}),
-    "f2": frozenset({ActionType.ROLLBACK_RELEASE}),
-    "f3": frozenset({ActionType.ROLLBACK_RELEASE}),
-    "f4": frozenset({ActionType.ROLLBACK_RELEASE}),
-    "f5": frozenset({ActionType.ROLLBACK_RELEASE}),
+    fault: frozenset(ActionType(name) for name in actions)
+    for fault, actions in FAULT_TO_ACTION_NAMES.items()
 }
 
 

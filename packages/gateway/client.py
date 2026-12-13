@@ -54,6 +54,7 @@ class ModelTier(StrEnum):
 
     FAST = "fast"
     REASONING = "reasoning"
+    ESCALATION = "escalation"
     JUDGE = "judge"
 
 
@@ -66,6 +67,7 @@ class GatewayConfig:
     model_fast: str
     model_reasoning: str
     model_judge: str
+    model_escalation: str = "google/gemini-3.8-flash"
     max_cost_usd: float = 0.25
     embedding_model: str = "qwen/qwen3-embedding-8b"
     embedding_dimensions: int = 384
@@ -77,6 +79,7 @@ class GatewayConfig:
             base_url=settings.openrouter_base_url,
             model_fast=settings.model_fast,
             model_reasoning=settings.model_reasoning,
+            model_escalation=settings.model_escalation,
             model_judge=settings.model_judge,
             max_cost_usd=settings.max_cost_usd,
             embedding_model=settings.embedding_model,
@@ -186,6 +189,12 @@ class OpenRouterGateway:
             candidates = [self._config.model_fast, self._config.model_reasoning]
         elif tier == ModelTier.REASONING:
             candidates = [self._config.model_reasoning, self._config.model_fast]
+        elif tier == ModelTier.ESCALATION:
+            candidates = [
+                self._config.model_escalation,
+                self._config.model_reasoning,
+                self._config.model_fast,
+            ]
         else:
             candidates = [
                 self._config.model_judge,
@@ -439,10 +448,23 @@ class OpenRouterGateway:
 
     def _sleep_for_retry(self, response: httpx.Response, attempt: int) -> None:
         retry_after = response.headers.get("Retry-After")
-        delay = (
+        header_delay: float | None = (
             float(retry_after)
             if retry_after and retry_after.replace(".", "", 1).isdigit()
-            else self._backoff_seconds * (2**attempt)
+            else None
         )
+        body_delay: float | None = None
+        if header_delay is None and response.status_code == 429:
+            try:
+                body = response.json()
+                meta = body.get("error", {}).get("metadata", {})
+                raw_sec = meta.get("retry_after_seconds")
+                if isinstance(raw_sec, (int, float)) and raw_sec > 0:
+                    body_delay = float(raw_sec) + 0.5
+            except Exception:
+                body_delay = None
+
+        exp_delay = min(30.0, self._backoff_seconds * (2**attempt))
+        delay = max(filter(None, (header_delay, body_delay, exp_delay)), default=exp_delay)
         if delay > 0:
             time.sleep(delay)

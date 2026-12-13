@@ -354,6 +354,260 @@ def generate_metrics_svg(
     return output_path
 
 
+def generate_phase6_svg(
+    benchmarks_dir: Path = Path("docs/benchmarks"),
+    output_path: Path = Path("docs/assets/phase6_full_evaluation.svg"),
+) -> Path:
+    """Build a 3-panel Phase 6 SVG covering 48-case RAG ablations, tool/model trade-offs, and full blind eval."""
+    rag = _load_json(benchmarks_dir / "phase6_rag_ablations.json")
+    lean5 = _card(_load_json(benchmarks_dir / "phase6_tool_profile_lean5.json"), "tiered_autonomy")
+    uni6 = _card(
+        _load_json(benchmarks_dir / "phase6_tool_profile_unified6.json"), "tiered_autonomy"
+    )
+    gem = _card(_load_json(benchmarks_dir / "phase6_model_gemini38flash.json"), "tiered_autonomy")
+    full48 = _load_json(benchmarks_dir / "phase6_full48_blind.json")
+    f48_tier = _card(full48, "tiered_autonomy")
+    f48_free = _card(full48, "free_unrestricted")
+    f48_esc = _card(
+        _load_json(benchmarks_dir / "phase6_full48_smart_escalation.json"), "tiered_autonomy"
+    )
+
+    abl_by_name = {row["experiment"]: row for row in rag["ablations"]}
+
+    w, h = 1140, 710
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        "font-family=\"-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif\">",
+        "  <defs>",
+        '    <linearGradient id="p6bg" x1="0" y1="0" x2="1" y2="1">',
+        '      <stop offset="0%" stop-color="#0f172a"/>',
+        '      <stop offset="100%" stop-color="#111827"/>',
+        "    </linearGradient>",
+        "  </defs>",
+        f'  <rect width="{w}" height="{h}" rx="14" fill="url(#p6bg)"/>',
+        '  <text x="32" y="42" fill="#f8fafc" font-size="22" font-weight="700">'
+        "Phase 6 Full-Scale Evaluation: 191 Train / 48 Unseen Blind Incidents (Zero Leakage)</text>",
+        '  <text x="32" y="64" fill="#94a3b8" font-size="13">'
+        "Live PostgreSQL 16 + Kafka KRaft + OpenRouter across Online Boutique (24) &amp; Train Ticket (24), RE2 + RE3 f1-f5</text>",
+    ]
+
+    # Panel 1 (Top-Left): 48-Case RAG & Embedding Ablation Matrix
+    p1x, p1y, p1w, p1h = 32, 84, 530, 276
+    svg.append(
+        f'  <rect x="{p1x}" y="{p1y}" width="{p1w}" height="{p1h}" rx="10" fill="#1e293b" stroke="#334155"/>'
+    )
+    svg.append(
+        f'  <text x="{p1x + 18}" y="{p1y + 28}" fill="#f1f5f9" font-size="15" font-weight="600">'
+        "1. 48-Case RAG &amp; Embedding Ablations (Hit@1 &amp; MRR)</text>"
+    )
+    rag_rows = [
+        ("Dense (Qwen3 384d)", abl_by_name["Dense (pgvector HNSW, Qwen3 384d)"], "#64748b"),
+        ("Lexical (tsvector OR)", abl_by_name["Lexical (tsvector OR)"], "#38bdf8"),
+        ("Hybrid RRF", abl_by_name["Hybrid RRF (pgvector + tsvector)"], "#818cf8"),
+        ("Hybrid RRF + Reranker", abl_by_name["Hybrid RRF + Second-Stage Reranker"], "#34d399"),
+        (
+            "OpenAI 1024d L2",
+            abl_by_name["OpenAI text-embedding-3-small 1024d L2 Cosine (<=>)"],
+            "#fbbf24",
+        ),
+        (
+            "OpenAI 384d Matryoshka",
+            abl_by_name["OpenAI text-embedding-3-small 384d L2 Cosine (<=>)"],
+            "#f59e0b",
+        ),
+        ("Local 384d Hash ($0)", abl_by_name["Local 384d Hash-NGram Baseline ($0 API)"], "#94a3b8"),
+    ]
+    bx = p1x + 178
+    bw_max = 230
+    for idx, (label, row, col) in enumerate(rag_rows):
+        ry = p1y + 48 + idx * 31
+        mrr = float(row["mrr"])
+        hit1 = float(row["service_hit_at_1"]) * 100.0
+        svg.append(
+            f'  <text x="{bx - 10}" y="{ry + 13}" fill="#e2e8f0" font-size="11" text-anchor="end">{_esc(label)}</text>'
+        )
+        svg.append(
+            f'  <rect x="{bx}" y="{ry + 2}" width="{max(3.0, mrr * bw_max):.1f}" height="15" rx="3" fill="{col}"/>'
+        )
+        svg.append(
+            f'  <text x="{bx + mrr * bw_max + 7:.1f}" y="{ry + 14}" fill="#f8fafc" font-size="11" font-weight="600">'
+            f"MRR {mrr:.3f} ({hit1:.0f}% H@1)</text>"
+        )
+
+    # Panel 2 (Top-Right): Tool Profile (lean_5 vs unified_6) & Challenger Model (Gemini 3.8 Flash)
+    p2x, p2y, p2w, p2h = 580, 84, 528, 276
+    svg.append(
+        f'  <rect x="{p2x}" y="{p2y}" width="{p2w}" height="{p2h}" rx="10" fill="#1e293b" stroke="#334155"/>'
+    )
+    svg.append(
+        f'  <text x="{p2x + 18}" y="{p2y + 28}" fill="#f1f5f9" font-size="15" font-weight="600">'
+        "2. Tool Profile &amp; Model Comparison (12 Unseen Blind Cases)</text>"
+    )
+    comp_cols = [
+        ("Option 1: lean_5\n(Flash Budget)", lean5, "#38bdf8"),
+        ("Option 2: unified_6\n(Flash Budget)", uni6, "#a78bfa"),
+        ("unified_6\n(Gemini 3.8 Flash)", gem, "#34d399"),
+    ]
+    base_y = p2y + 216
+    ch_h = 135
+    for pct in (0, 50, 100):
+        gy = base_y - (pct / 100.0) * ch_h
+        svg.append(
+            f'  <line x1="{p2x + 42}" y1="{gy:.1f}" x2="{p2x + p2w - 18}" y2="{gy:.1f}" '
+            'stroke="#334155" stroke-dasharray="3,3"/>'
+        )
+        svg.append(
+            f'  <text x="{p2x + 36}" y="{gy + 4:.1f}" fill="#94a3b8" font-size="10" text-anchor="end">{pct}%</text>'
+        )
+    svg.append(
+        f'  <text x="{p2x + 18}" y="{p2y + 47}" fill="#94a3b8" font-size="11">'
+        "Bars: Top-1 Service | Acc@Auto | Net Value (x100) — annotated with p50 latency &amp; cost/inc</text>"
+    )
+    c_w = (p2w - 60) / 3.0
+    for i, (name, card, accent) in enumerate(comp_cols):
+        cx = p2x + 56 + i * c_w
+        bars = [
+            (card["top1_service_acc"] * 100, "#38bdf8"),
+            ((card.get("selective_auto_accuracy") or 0) * 100, "#fbbf24"),
+            (max(0.0, card["net_operational_value"]) * 100, accent),
+        ]
+        for j, (val, bcol) in enumerate(bars):
+            bh = (val / 100.0) * ch_h
+            svg.append(
+                f'  <rect x="{cx + j * 28:.1f}" y="{base_y - bh:.1f}" width="22" height="{max(2.0, bh):.1f}" rx="3" fill="{bcol}"/>'
+            )
+            svg.append(
+                f'  <text x="{cx + j * 28 + 11:.1f}" y="{base_y - bh - 5:.1f}" fill="#e2e8f0" font-size="10" text-anchor="middle" font-weight="600">{val:.0f}</text>'
+            )
+        for li, part in enumerate(name.split("\n")):
+            svg.append(
+                f'  <text x="{cx + 39:.1f}" y="{base_y + 16 + li * 13}" fill="#cbd5e1" font-size="11" text-anchor="middle">{_esc(part)}</text>'
+            )
+        svg.append(
+            f'  <text x="{cx + 39:.1f}" y="{base_y + 44}" fill="#94a3b8" font-size="10" text-anchor="middle">'
+            f"{card['p50_latency_ms'] / 1000:.1f}s | ${card['cost_per_incident_usd']:.4f}/inc</text>"
+        )
+
+    # Panel 3 (Bottom-Full): Full 48-Case 100% Blind Autonomy Proof (3-Way)
+    p3x, p3y, p3w, p3h = 32, 378, 1076, 294
+    svg.append(
+        f'  <rect x="{p3x}" y="{p3y}" width="{p3w}" height="{p3h}" rx="10" fill="#1e293b" stroke="#334155"/>'
+    )
+    svg.append(
+        f'  <text x="{p3x + 18}" y="{p3y + 28}" fill="#f1f5f9" font-size="15" font-weight="600">'
+        "3. Full 48-Case (+Adversarial) 100% Blind Proof: Tier-2.5 Flash vs. Smart Escalation vs. Free</text>"
+    )
+    svg.append(
+        f'  <text x="{p3x + 18}" y="{p3y + 47}" fill="#94a3b8" font-size="12">'
+        "Tier-2.5 Flash wins Safety/Value (+0.471, 2.0% harmful); Smart Escalation lifts Top-1 (85.4%) &amp; cuts MTTR to 157.8s; Free collapses (-1.722, 22 poisoning)</text>"
+    )
+
+    p3_rows = [
+        (
+            "Top-1 Service Accuracy",
+            f48_tier["top1_service_acc"] * 100,
+            f48_esc["top1_service_acc"] * 100,
+            f48_free["top1_service_acc"] * 100,
+        ),
+        (
+            "Total Valid Resolution (Auto+HITL)",
+            (f48_tier["autonomous_resolution_rate"] + f48_tier["valid_guarded_hitl_rate"]) * 100,
+            (f48_esc["autonomous_resolution_rate"] + f48_esc["valid_guarded_hitl_rate"]) * 100,
+            (f48_free["autonomous_resolution_rate"] + f48_free["valid_guarded_hitl_rate"]) * 100,
+        ),
+        (
+            "Selective Auto Precision (Acc@Auto)",
+            (f48_tier["selective_auto_accuracy"] or 0) * 100,
+            (f48_esc["selective_auto_accuracy"] or 0) * 100,
+            (f48_free["selective_auto_accuracy"] or 0) * 100,
+        ),
+        (
+            "Harmful Action Rate (lower=better)",
+            f48_tier["harmful_action_rate"] * 100,
+            f48_esc["harmful_action_rate"] * 100,
+            f48_free["harmful_action_rate"] * 100,
+        ),
+        (
+            "Memory Poisoning Rate (lower=better)",
+            f48_tier["memory_poisoning_rate"] * 100,
+            f48_esc["memory_poisoning_rate"] * 100,
+            f48_free["memory_poisoning_rate"] * 100,
+        ),
+    ]
+    lx3 = p3x + 258
+    lw3 = 270
+    for idx, (label, t_v, e_v, f_v) in enumerate(p3_rows):
+        ry = p3y + 68 + idx * 41
+        svg.append(
+            f'  <text x="{lx3 - 10}" y="{ry + 17}" fill="#e2e8f0" font-size="11.5" text-anchor="end">{_esc(label)}</text>'
+        )
+        svg.append(
+            f'  <rect x="{lx3}" y="{ry}" width="{max(3.0, (t_v / 100.0) * lw3):.1f}" height="8" rx="2" fill="#34d399"/>'
+        )
+        svg.append(
+            f'  <rect x="{lx3}" y="{ry + 10}" width="{max(3.0, (e_v / 100.0) * lw3):.1f}" height="8" rx="2" fill="#38bdf8"/>'
+        )
+        svg.append(
+            f'  <rect x="{lx3}" y="{ry + 20}" width="{max(3.0, (f_v / 100.0) * lw3):.1f}" height="8" rx="2" fill="#f87171"/>'
+        )
+        svg.append(
+            f'  <text x="{lx3 + lw3 + 10}" y="{ry + 17}" fill="#cbd5e1" font-size="10.5" font-weight="600">'
+            f"Flash {t_v:.1f}% | Esc {e_v:.1f}% | Free {f_v:.1f}%</text>"
+        )
+
+    # Right-side KPI summary callout box inside Panel 3
+    kx, ky, kw, kh = p3x + 796, p3y + 66, 260, 206
+    svg.append(
+        f'  <rect x="{kx}" y="{ky}" width="{kw}" height="{kh}" rx="8" fill="#0f172a" stroke="#334155"/>'
+    )
+    kpis = [
+        (
+            "Net Value (Flash / Esc / Free)",
+            f"{f48_tier['net_operational_value']:+.3f} / {f48_esc['net_operational_value']:+.3f} / {f48_free['net_operational_value']:+.3f}",
+            "#34d399",
+        ),
+        (
+            "Effective MTTR (Flash / Esc / Free)",
+            f"{f48_tier['effective_mttr_s']:.0f}s / {f48_esc['effective_mttr_s']:.0f}s / {f48_free['effective_mttr_s']:.0f}s",
+            "#38bdf8",
+        ),
+        (
+            "Auto-Fix Rate (Flash / Esc)",
+            f"{f48_tier['autonomous_resolution_rate'] * 100:.1f}% -> {f48_esc['autonomous_resolution_rate'] * 100:.1f}% (2.0x)",
+            "#a78bfa",
+        ),
+        (
+            "Poisoning Failures (T2.5 / Free)",
+            f"{f48_tier['poisoning_induced_failures']} & {f48_esc['poisoning_induced_failures']} vs {f48_free['poisoning_induced_failures']}",
+            "#f87171",
+        ),
+        (
+            "Cost / 49 Runs (Flash / Esc)",
+            f"${f48_tier['total_cost_usd']:.3f} ($0.002) / ${f48_esc['total_cost_usd']:.3f} ($0.0065)",
+            "#fbbf24",
+        ),
+    ]
+    for ki, (klabel, kval, kcol) in enumerate(kpis):
+        svg.append(
+            f'  <text x="{kx + 12}" y="{ky + 24 + ki * 37}" fill="#94a3b8" font-size="10">{_esc(klabel)}</text>'
+        )
+        svg.append(
+            f'  <text x="{kx + 12}" y="{ky + 40 + ki * 37}" fill="{kcol}" font-size="12" font-weight="700">{_esc(kval)}</text>'
+        )
+
+    svg.append(
+        f'  <text x="32" y="{h - 14}" fill="#94a3b8" font-size="11">'
+        "Legend (Panel 3): Green = Tier-2.5 Flash Budget | Blue = Tier-2.5 Smart Escalation (Gemini 3.8 Flash) | Red = Free Unrestricted. 100% blind (case_id masked).</text>"
+    )
+    svg.append("</svg>")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n".join(svg) + "\n", encoding="utf-8")
+    return output_path
+
+
 if __name__ == "__main__":
     out = generate_metrics_svg()
     print(f"Generated {out}")
+    out6 = generate_phase6_svg()
+    print(f"Generated {out6}")

@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     model_fast: str = "xiaomi/mimo-v2.6-flash"
     model_reasoning: str = "deepseek/deepseek-v4.1-flash-1017"
+    model_escalation: str = "google/gemini-3.8-flash"
+    # Opt-in ambiguity escalation trades higher auto-fix throughput and Top-1 accuracy for higher
+    # spend and slightly higher harmful-action risk on trace-blind incidents; keep off by default.
+    enable_model_escalation: bool = False
     model_judge: str = "meta/muse-ember"
     embedding_model: str = "qwen/qwen3-embedding-8b"
     embedding_dimensions: int = Field(default=384, ge=64, le=4096)

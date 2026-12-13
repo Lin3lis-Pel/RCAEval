@@ -18,10 +18,16 @@ from packages.common.config import Settings, get_settings
 from packages.common.logging import configure_logging
 from packages.gateway.client import GatewayConfig, OpenRouterGateway, is_configured_api_key
 from packages.rag.embedder import OpenRouterEmbedder
-from packages.rag.retriever import CollectionName, HybridRetriever, RetrievalMode
+from packages.rag.retriever import (
+    CollectionName,
+    HybridRetriever,
+    LexicalSymptomReranker,
+    RetrievalMode,
+)
 from services.mcp_server.tools import (
     DiagnosticToolkit,
     HypothesisEvaluationResult,
+    IncidentHypothesisAnalysisResult,
     IncidentLogsResult,
     KnowledgeSearchResult,
     MetricAnomaliesResult,
@@ -30,6 +36,8 @@ from services.mcp_server.tools import (
     SignalCorrelationResult,
     TraceBottlenecksResult,
 )
+
+ToolProfile = Literal["lean_5", "unified_6", "legacy_7"]
 
 MCP_TOOL_CALLS_TOTAL = Counter(
     "aegis_mcp_tool_calls_total",
@@ -74,12 +82,25 @@ def build_default_toolkit(
                 gateway=gateway,
             )
 
-    retriever = HybridRetriever(cfg.postgres_dsn, embedder=embedder)
+    retriever = HybridRetriever(
+        cfg.postgres_dsn, embedder=embedder, reranker=LexicalSymptomReranker()
+    )
     return DiagnosticToolkit(repository=repository, retriever=retriever)
 
 
-def create_mcp_server(toolkit: DiagnosticToolkit) -> MCPServer:
-    """Create and register the 5 typed read-only diagnostic tools on an `MCPServer` instance."""
+def create_mcp_server(
+    toolkit: DiagnosticToolkit,
+    *,
+    profile: ToolProfile = "unified_6",
+) -> MCPServer:
+    """Create and register typed read-only diagnostic tools for the requested MCP tool profile.
+
+    Profiles:
+      - `lean_5`: 5 atomic data tools only (correlation & hypothesis checks run in-orchestrator).
+      - `unified_6`: 5 atomic data tools + 1 unified `analyze_incident_hypothesis` tool.
+      - `legacy_7`: 5 atomic data tools + separate `correlate_incident_signals` and
+        `evaluate_candidate_hypothesis` tools.
+    """
     server = MCPServer(
         name="aegis-rca-mcp",
         instructions=(
@@ -212,51 +233,85 @@ def create_mcp_server(toolkit: DiagnosticToolkit) -> MCPServer:
             lambda: toolkit.get_service_topology(system, service=service),
         )
 
-    @server.tool(
-        name="correlate_incident_signals",
-        description=(
-            "Cross-correlate metrics, traces, error logs, and topology to decode gRPC/HTTP error "
-            "codes, separate physical resource saturation from minor spikes, filter stale pre-fault "
-            "noise, and produce a symptom-grounded knowledge-base query."
-        ),
-    )
-    def correlate_incident_signals(
-        case_id: str,
-        system: str,
-    ) -> SignalCorrelationResult:
-        return _instrument_call(
-            "correlate_incident_signals",
-            lambda: toolkit.correlate_incident_signals(case_id, system=system),
-        )
+    if profile == "unified_6":
 
-    @server.tool(
-        name="evaluate_candidate_hypothesis",
-        description=(
-            "Self-evaluate a candidate root-cause service, fault class, and proposed remediation "
-            "against correlated telemetry evidence to flag physical signal conflicts before acting."
-        ),
-    )
-    def evaluate_candidate_hypothesis(
-        case_id: str,
-        system: str,
-        candidate_service: str,
-        candidate_fault: str,
-        proposed_action: str,
-        target_service: str,
-        confidence: float = 0.8,
-    ) -> HypothesisEvaluationResult:
-        return _instrument_call(
-            "evaluate_candidate_hypothesis",
-            lambda: toolkit.evaluate_candidate_hypothesis(
-                case_id,
-                system=system,
-                candidate_service=candidate_service,
-                candidate_fault=candidate_fault,
-                proposed_action=proposed_action,
-                target_service=target_service,
-                confidence=confidence,
+        @server.tool(
+            name="analyze_incident_hypothesis",
+            description=(
+                "Cross-correlate metrics, traces, error logs, and topology into physical fault "
+                "hypotheses and optionally validate a candidate (service, fault, action) for "
+                "contradictions, dual-signal HITL ambiguity, and memory-write safety."
             ),
         )
+        def analyze_incident_hypothesis(
+            case_id: str,
+            system: str,
+            candidate_service: str | None = None,
+            candidate_fault: str | None = None,
+            proposed_action: str | None = None,
+            target_service: str | None = None,
+            confidence: float = 0.8,
+        ) -> IncidentHypothesisAnalysisResult:
+            return _instrument_call(
+                "analyze_incident_hypothesis",
+                lambda: toolkit.analyze_incident_hypothesis(
+                    case_id,
+                    system=system,
+                    candidate_service=candidate_service,
+                    candidate_fault=candidate_fault,
+                    proposed_action=proposed_action,
+                    target_service=target_service,
+                    confidence=confidence,
+                ),
+            )
+
+    elif profile == "legacy_7":
+
+        @server.tool(
+            name="correlate_incident_signals",
+            description=(
+                "Cross-correlate metrics, traces, error logs, and topology to decode gRPC/HTTP error "
+                "codes, separate physical resource saturation from minor spikes, filter stale pre-fault "
+                "noise, and produce a symptom-grounded knowledge-base query."
+            ),
+        )
+        def correlate_incident_signals(
+            case_id: str,
+            system: str,
+        ) -> SignalCorrelationResult:
+            return _instrument_call(
+                "correlate_incident_signals",
+                lambda: toolkit.correlate_incident_signals(case_id, system=system),
+            )
+
+        @server.tool(
+            name="evaluate_candidate_hypothesis",
+            description=(
+                "Self-evaluate a candidate root-cause service, fault class, and proposed remediation "
+                "against correlated telemetry evidence to flag physical signal conflicts before acting."
+            ),
+        )
+        def evaluate_candidate_hypothesis(
+            case_id: str,
+            system: str,
+            candidate_service: str,
+            candidate_fault: str,
+            proposed_action: str,
+            target_service: str,
+            confidence: float = 0.8,
+        ) -> HypothesisEvaluationResult:
+            return _instrument_call(
+                "evaluate_candidate_hypothesis",
+                lambda: toolkit.evaluate_candidate_hypothesis(
+                    case_id,
+                    system=system,
+                    candidate_service=candidate_service,
+                    candidate_fault=candidate_fault,
+                    proposed_action=proposed_action,
+                    target_service=target_service,
+                    confidence=confidence,
+                ),
+            )
 
     return server
 
