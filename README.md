@@ -9,6 +9,37 @@ Enterprise-style autonomous incident investigation and Root Cause Analysis (RCA)
 * **OpenRouter Multi-Model Gateway:** Tiered routing across cost-effective worker models (`xiaomi/mimo-v2.6-flash`, `deepseek/deepseek-v4.1-flash-1017`), `qwen/qwen3-embedding-8b` embeddings, and `meta/muse-ember` for LLM-as-a-Judge faithfulness grading, with fallback chains, PII redaction, and hard `MAX_COST_USD` caps.
 * **MCP Tool Boundary & LangGraph Agent:** Agent investigates live anomalies strictly through 7 typed read-only MCP tools (`metrics`, `traces`, `logs`, `knowledge_base`, `topology`, `correlate_incident_signals`, `evaluate_candidate_hypothesis`) with deterministic citation and self-evaluation verification before emitting structured RCA reports.
 
+## How the Agent Investigates an Incident (7 Read-Only MCP Tools)
+When an edge alert fires (e.g., `frontend` or `ts-ui-dashboard` SLO degradation), the LangGraph agent never runs raw SQL or arbitrary shell commands. Instead, it investigates strictly through **7 typed, read-only MCP tools** ([`services/mcp_server/tools.py`](services/mcp_server/tools.py), [`services/mcp_server/server.py`](services/mcp_server/server.py)):
+
+```mermaid
+flowchart TD
+    A["1. Alert Arrives (e.g. frontend slow / high error rate)"] --> B["2. Triage (FAST LLM) grounded in real service topology"]
+    B --> C["3. Phase-1 Telemetry Fan-Out (Parallel MCP Tools 1-4)"]
+    C --> D["4. Cross-Modality Correlation (MCP Tool 6: correlate_incident_signals)"]
+    D --> E["5. Phase-2 Symptom-Grounded RAG (MCP Tool 5: search_knowledge_base + leaf topology)"]
+    E --> F["6. Root Cause & Fix Synthesis (REASONING LLM over structured digest)"]
+    F --> G["7. Verification & Sanity Check (Citations + Action Alignment + MCP Tool 7)"]
+    G -->|"Contradiction or missing citation"| F
+    G -->|"Verified, clear, reversible LOW/MED risk"| H["Auto-Execute (Tier 2.5) + Audit Log"]
+    G -->|"HIGH risk rollback OR dual-signal ambiguity"| I["Pause at HITL Gate (1-Click SRE Approve / Reject / Alternative Actions)"]
+```
+
+### The 5 Core Data Tools (Gather Raw Evidence & Knowledge)
+| # | MCP Tool | Role | What It Checks & Why It Exists |
+| :---: | :--- | :--- | :--- |
+| 1 | `query_metric_anomalies` | **Vital Signs Monitor** | Compares live CPU, memory, disk I/O, socket, and latency ticks against each service's 80%-split normal baseline to rank spikes and identify earliest breaches. |
+| 2 | `query_trace_bottlenecks` | **Call-Chain Tracker** | Walks distributed trace trees (`parent_span_id -> span_id`) from the edge victim down to the deepest failing leaf service, surfacing gRPC/HTTP status codes and p95 bottlenecks. |
+| 3 | `search_incident_logs` | **Error Log Reader** | Filters live container logs in SQL (`errors_only`) and compresses repetitive lines via **Drain3** into ranked structural error templates with timestamps. |
+| 4 | `get_service_topology` | **Architecture Map** | Exposes upstream callers and downstream dependencies so triage never hallucinates service names and knows which caller can safely apply a circuit breaker. |
+| 5 | `search_knowledge_base` | **Runbook & Memory Library** | Runs PostgreSQL hybrid RAG (`pgvector` HNSW + `tsvector` GIN with RRF) over SRE runbooks, 80%-split postmortems, and Drain3 templates. |
+
+### The 2 Correlation & Self-Evaluation Tools (Connect the Dots & Guard Decisions)
+| # | MCP Tool | Role | What It Checks & Why It Exists |
+| :---: | :--- | :--- | :--- |
+| 6 | `correlate_incident_signals` | **Detective Summary** | Joins metrics, traces, and logs *before* RAG search to distinguish real physical saturation vs. code bugs (fast gRPC `UNIMPLEMENTED`/`UNKNOWN` or HTTP `5xx`) vs. network loss/delay, filters stale pre-fault noise, and builds a sharp symptom-based query for Tool 5. |
+| 7 | `evaluate_candidate_hypothesis` | **Sanity Check & HITL Alarm** | Evaluates the draft `(service, fault, action)` against physical evidence before acting or writing memory: triggers self-correction on contradictions, blocks unsafe memory writes (`safe_to_write_memory`), and escalates to HITL (`recommend_hitl`) when competing fault families fire simultaneously. |
+
 ## Key Engineering Decisions
 See `docs/adr/` for full Architecture Decision Records:
 1. **Single-Database PostgreSQL (`pgvector` + `tsvector`) ([ADR-0001](docs/adr/0001-unified-postgresql-storage.md)):** Avoided introducing a separate vector database or analytical engine (removed DuckDB in favor of native `pandas`/`pyarrow` Parquet reads). Drain3 collapses millions of noisy log lines into a few thousand unique templates, keeping the vector corpus small enough for sub-5 ms `pgvector` HNSW cosine search combined with `tsvector` GIN full-text search via Reciprocal Rank Fusion (RRF), while mapping 1:1 to GCP Cloud SQL.
