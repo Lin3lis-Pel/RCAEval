@@ -11,9 +11,9 @@ variable "cluster_name" {
 }
 
 variable "instance_type" {
-  description = "EC2 instance type (t3.large = 2 vCPU / 8 GB RAM, comfortably runs k3s + Postgres + Kafka + CNCF stack)."
+  description = "Free-Plan-eligible EC2 instance type (m7i-flex.large = 2 vCPU / 8 GB RAM, runs full CNCF k3s stack)."
   type        = string
-  default     = "t3.large"
+  default     = "m7i-flex.large"
 }
 
 variable "ssh_public_key" {

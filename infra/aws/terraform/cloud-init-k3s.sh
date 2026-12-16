@@ -25,9 +25,14 @@ if ! command -v aws >/dev/null 2>&1; then
 fi
 
 # Install CNCF Sandbox k3s (real Kubernetes, $0 control plane); disable bundled Traefik so
-# CNCF Envoy Gateway can serve Gateway API routes cleanly.
-PUBLIC_IP="$(curl -fsSL http://169.254.169.254/latest/meta-data/public-ipv4 || true)"
-curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --disable traefik --write-kubeconfig-mode 644 --tls-san ${PUBLIC_IP}" sh -
+# CNCF Envoy Gateway can serve Gateway API routes cleanly. Use IMDSv2 token for public IP.
+IMDS_TOKEN="$(curl -sX PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)"
+PUBLIC_IP="$(curl -fsSL -H "X-aws-ec2-metadata-token: ${IMDS_TOKEN}" http://169.254.169.254/latest/meta-data/public-ipv4 || true)"
+SAN_FLAG=""
+if [ -n "${PUBLIC_IP}" ]; then
+  SAN_FLAG="--tls-san ${PUBLIC_IP}"
+fi
+curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --disable traefik --write-kubeconfig-mode 644 ${SAN_FLAG}" sh -
 
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 until kubectl get nodes >/dev/null 2>&1; do sleep 3; done
@@ -47,8 +52,14 @@ helm upgrade --install keda kedacore/keda \
   --namespace keda --create-namespace --wait
 
 # Install CNCF Graduated Envoy Gateway (Kubernetes Gateway API).
+# k3s >= 1.37 pre-installs Gateway API v1.7+ CRDs protected by safe-upgrades ValidatingAdmissionPolicy,
+# and Envoy Gateway CRDs exceed Helm's 1 MB release secret limit, so server-side apply Envoy CRDs directly.
+helm template eg-crds oci://docker.io/envoyproxy/gateway-crds-helm \
+  --set crds.gatewayAPI.enabled=false \
+  --set crds.envoyGateway.enabled=true \
+  | kubectl apply --server-side -f -
 helm upgrade --install eg oci://docker.io/envoyproxy/gateway-helm \
-  --version v1.2.6 --namespace envoy-gateway-system --create-namespace --wait
+  --namespace envoy-gateway-system --create-namespace --skip-crds --wait --timeout 5m
 
 # Install Prometheus + Grafana (exposed on NodePort 30090 for live HPA & latency monitoring).
 helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \

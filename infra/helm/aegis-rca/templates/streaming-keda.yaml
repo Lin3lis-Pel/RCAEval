@@ -17,7 +17,7 @@ spec:
   triggers:
     - type: kafka
       metadata:
-        bootstrapServers: {{ .Values.kafka.bootstrapServers | quote }}
+        bootstrapServers: {{ printf "%s-kafka.%s.svc.cluster.local:29092" (include "aegis-rca.fullname" .) .Release.Namespace | quote }}
         consumerGroup: {{ .Values.streaming.consumerGroup | quote }}
         topic: {{ .Values.streaming.keda.topic | quote }}
         lagThreshold: {{ .Values.streaming.keda.lagThreshold | quote }}

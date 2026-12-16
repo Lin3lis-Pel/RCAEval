@@ -16,7 +16,12 @@ from prometheus_client import Counter, start_http_server
 
 from packages.common.config import Settings, get_settings
 from packages.common.logging import configure_logging
-from packages.gateway.client import GatewayConfig, OpenRouterGateway, is_configured_api_key
+from packages.gateway.client import (
+    DeterministicStubGateway,
+    GatewayConfig,
+    OpenRouterGateway,
+    is_configured_api_key,
+)
 from packages.rag.embedder import OpenRouterEmbedder
 from packages.rag.retriever import (
     CollectionName,
@@ -73,14 +78,24 @@ def build_default_toolkit(
 
     embedder: OpenRouterEmbedder | None = None
     if enable_embeddings:
-        api_key = cfg.openrouter_api_key.get_secret_value()
-        if is_configured_api_key(api_key):
-            gateway = OpenRouterGateway(GatewayConfig.from_settings(cfg))
+        if cfg.gateway_mode == "deterministic_stub":
+            stub_gateway = DeterministicStubGateway(
+                GatewayConfig.from_settings(cfg), stub_latency_ms=0
+            )
             embedder = OpenRouterEmbedder(
                 model=cfg.embedding_model,
                 dimensions=cfg.embedding_dimensions,
-                gateway=gateway,
+                gateway=stub_gateway,
             )
+        else:
+            api_key = cfg.openrouter_api_key.get_secret_value()
+            if is_configured_api_key(api_key):
+                gateway = OpenRouterGateway(GatewayConfig.from_settings(cfg))
+                embedder = OpenRouterEmbedder(
+                    model=cfg.embedding_model,
+                    dimensions=cfg.embedding_dimensions,
+                    gateway=gateway,
+                )
 
     retriever = HybridRetriever(
         cfg.postgres_dsn, embedder=embedder, reranker=LexicalSymptomReranker()

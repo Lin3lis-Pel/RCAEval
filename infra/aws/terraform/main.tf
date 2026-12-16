@@ -160,9 +160,7 @@ resource "aws_instance" "k3s_node" {
     volume_type = "gp3"
   }
 
-  user_data = templatefile("${path.module}/cloud-init-k3s.sh", {
-    aws_region = var.aws_region
-  })
+  user_data = file("${path.module}/cloud-init-k3s.sh")
 
   tags = {
     Name = var.cluster_name

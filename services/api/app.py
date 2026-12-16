@@ -551,7 +551,7 @@ def build_default_app(settings: Settings | None = None) -> FastAPI:
     configure_tracing(
         service_name=f"{cfg.otel_service_name}-api",
         otlp_endpoint=cfg.otel_exporter_otlp_endpoint,
-        enabled=cfg.app_env != "ci",
+        enabled=cfg.app_env != "ci" and bool(cfg.otel_exporter_otlp_endpoint.strip()),
     )
     repo = PostgresAgentRepository(cfg.postgres_dsn)
     toolkit = build_default_toolkit(cfg)

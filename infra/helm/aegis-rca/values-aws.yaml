@@ -6,6 +6,13 @@ api:
     GATEWAY_MODE: deterministic_stub
     STUB_LATENCY_MS: "120"
     ENABLE_MODEL_ESCALATION: "false"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 750m
+      memory: 768Mi
   hpa:
     enabled: true
     minReplicas: 1
@@ -23,6 +30,9 @@ streaming:
     maxReplicaCount: 4
     lagThreshold: "25"
 
+kafka:
+  bootstrapServers: aegis-rca-kafka.aegis-rca.svc.cluster.local:29092
+
 gateway:
   enabled: true
   gatewayClassName: eg
@@ -31,3 +41,4 @@ gateway:
 observability:
   serviceMonitor:
     enabled: true
+  otelEndpoint: ""
