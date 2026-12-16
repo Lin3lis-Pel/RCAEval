@@ -1,0 +1,79 @@
+{
+  "title": "AegisRCA — Agentic AIOps & Kubernetes Autoscaling",
+  "uid": "aegis-rca-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "OpenRouter Gateway Request Rate (by Tier & Status)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (tier, status) (rate(aegis_gateway_requests_total[1m]))",
+          "legendFormat": "{{tier}} ({{status}})"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Cumulative OpenRouter Spend (USD)",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(aegis_gateway_cost_usd_total)",
+          "legendFormat": "USD"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 4 } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Agent Silent Fallbacks (Target = 0)",
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(aegis_agent_fallbacks_total)",
+          "legendFormat": "Fallbacks"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Kubernetes HPA Replicas (API Autoscaling)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "kube_horizontalpodautoscaler_status_current_replicas{horizontalpodautoscaler=~\"aegis-rca.*\"}",
+          "legendFormat": "Current Replicas"
+        },
+        {
+          "expr": "kube_horizontalpodautoscaler_status_desired_replicas{horizontalpodautoscaler=~\"aegis-rca.*\"}",
+          "legendFormat": "Desired Replicas"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Streaming Anomaly Alerts & Kafka Consumer Throughput",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "sum by (topic) (rate(aegis_streaming_messages_consumed_total[1m]))",
+          "legendFormat": "consumed {{topic}}"
+        },
+        {
+          "expr": "sum(rate(aegis_streaming_alerts_emitted_total[1m]))",
+          "legendFormat": "CloudEvents alerts/s"
+        }
+      ]
+    }
+  ]
+}

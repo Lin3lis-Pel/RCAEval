@@ -468,3 +468,163 @@ class OpenRouterGateway:
         delay = max(filter(None, (header_delay, body_delay, exp_delay)), default=exp_delay)
         if delay > 0:
             time.sleep(delay)
+
+
+class DeterministicStubGateway(OpenRouterGateway):
+    """Zero-cost deterministic gateway for Kubernetes HPA/load testing and offline UI demos.
+
+    Executes the full LangGraph + MCP + PostgreSQL + SSE path while synthesizing valid JSON
+    triage/reasoning responses and simulating configurable LLM latency at $0.00 API spend.
+    """
+
+    def __init__(
+        self,
+        config: GatewayConfig,
+        *,
+        stub_latency_ms: int = 150,
+    ) -> None:
+        from dataclasses import replace
+
+        safe_cfg = (
+            config
+            if is_configured_api_key(config.api_key)
+            else replace(config, api_key="stub-deterministic-mode")
+        )
+        super().__init__(safe_cfg, max_retries=0, backoff_seconds=0.0)
+        self._stub_latency_ms = max(0, int(stub_latency_ms))
+
+    def chat(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        tier: ModelTier = ModelTier.FAST,
+        temperature: float = 0.0,
+        max_tokens: int = 512,
+        reasoning_effort: str | None = None,
+        reasoning_max_tokens: int | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> ChatResponse:
+        import json
+
+        start = time.perf_counter()
+        if self._stub_latency_ms > 0:
+            time.sleep(self._stub_latency_ms / 1000.0)
+
+        joined = "\n".join(str(m.get("content", "")) for m in messages)
+        # Extract grounded target service and evidence IDs from the prompt digest when present.
+        svc_match = re.search(
+            r'"(?:primary_suspect|service|target_service)"\s*:\s*"([a-zA-Z0-9_-]+)"',
+            joined,
+        )
+        service = svc_match.group(1) if svc_match else "checkoutservice"
+        fault_match = re.search(
+            r'"(?:fault_hint|fault_type|likely_fault)"\s*:\s*"(cpu|mem|disk|delay|loss|socket|f[1-5])"',
+            joined,
+        )
+        fault = fault_match.group(1) if fault_match else "cpu"
+
+        if tier == ModelTier.FAST:
+            payload: dict[str, Any] = {
+                "suspected_services": [service],
+                "kb_query": f"{service} {fault} latency error anomaly",
+                "focus_notes": f"Stub triage focusing on {service} ({fault}).",
+            }
+        else:
+            # Synthesize a conservative HITL-gated proposal grounded in observed MCP outputs.
+            metric_match = re.search(
+                r'"service"\s*:\s*"([a-zA-Z0-9_-]+)"[^}]*"metric"\s*:\s*"([^"]+)"',
+                joined,
+            )
+            citations: list[dict[str, Any]] = []
+            if metric_match:
+                service = metric_match.group(1)
+                citations.append(
+                    {
+                        "source_type": "metric",
+                        "service": service,
+                        "identifier": metric_match.group(2),
+                        "snippet": f"Observed anomalous metric {metric_match.group(2)} on {service}.",
+                    }
+                )
+            else:
+                kb_match = re.search(r'"item_id"\s*:\s*"([^"]+)"', joined)
+                if kb_match:
+                    citations.append(
+                        {
+                            "source_type": "runbook",
+                            "service": service,
+                            "identifier": kb_match.group(1),
+                            "snippet": f"Referenced runbook {kb_match.group(1)} for {service}.",
+                        }
+                    )
+            is_resource = fault in {"cpu", "mem", "disk"}
+            payload = {
+                "decision": "conclude",
+                "root_cause_service": service,
+                "fault_category": fault,
+                "confidence": 0.78,
+                "ranked_candidates": [
+                    {
+                        "service": service,
+                        "confidence": 0.78,
+                        "rationale": f"Primary anomaly signature on {service} ({fault}).",
+                    }
+                ],
+                "summary": (
+                    f"[Deterministic Load-Test Stub] Localized {fault} fault on {service} "
+                    "for end-to-end API, SSE, and Kubernetes autoscaling validation."
+                ),
+                "remediation_steps": [
+                    f"Inspect live pods and telemetry for {service}.",
+                    f"Execute bounded reversible mitigation for {fault}.",
+                ],
+                "evidence_citations": citations,
+                "proposed_action": {
+                    "action_type": "scale_replicas" if is_resource else "restart_service",
+                    "target_service": service,
+                    "parameters": (
+                        {"replicas": 4, "previous_replicas": 2} if is_resource else {"max_pods": 1}
+                    ),
+                    "rationale": f"Reversible mitigation for {fault} anomaly on {service}.",
+                },
+            }
+
+        model_name = f"stub/{tier.value}"
+        GATEWAY_REQUESTS_TOTAL.labels(
+            endpoint="chat", tier=tier.value, model=model_name, status="ok"
+        ).inc()
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        return ChatResponse(
+            model=model_name,
+            tier=tier,
+            content=json.dumps(payload),
+            prompt_tokens=128,
+            completion_tokens=96,
+            total_tokens=224,
+            cost_usd=0.0,
+            latency_ms=latency_ms,
+        )
+
+    def embed(
+        self,
+        texts: Sequence[str],
+        *,
+        model: str | None = None,
+        dimensions: int | None = None,
+        batch_size: int = 25,
+        request_delay_seconds: float = 0.0,
+    ) -> EmbeddingResponse:
+        start = time.perf_counter()
+        dims = dimensions or self._config.embedding_dimensions
+        vectors = [[1.0 / math.sqrt(dims)] * dims for _ in texts]
+        resolved_model = f"stub/{model or self._config.embedding_model}"
+        GATEWAY_REQUESTS_TOTAL.labels(
+            endpoint="embeddings", tier="embedding", model=resolved_model, status="ok"
+        ).inc()
+        return EmbeddingResponse(
+            model=resolved_model,
+            vectors=vectors,
+            total_tokens=len(texts) * 16,
+            cost_usd=0.0,
+            latency_ms=(time.perf_counter() - start) * 1000.0,
+        )

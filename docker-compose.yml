@@ -84,6 +84,83 @@ services:
       - prometheus_data:/prometheus
     mem_limit: 512m
 
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: RCAEval-grafana
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    mem_limit: 512m
+
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    container_name: RCAEval-api
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-aegis_rca}
+      POSTGRES_USER: ${POSTGRES_USER:-aegis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegis_local_dev_password}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GATEWAY_MODE: ${GATEWAY_MODE:-live}
+      STUB_LATENCY_MS: ${STUB_LATENCY_MS:-150}
+    mem_limit: 768m
+
+  streaming:
+    build:
+      context: .
+      dockerfile: services/streaming/Dockerfile
+    container_name: RCAEval-streaming
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "9101:9101"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-aegis_rca}
+      POSTGRES_USER: ${POSTGRES_USER:-aegis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegis_local_dev_password}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    mem_limit: 512m
+
+  ui:
+    build:
+      context: services/ui
+      dockerfile: Dockerfile
+    container_name: RCAEval-ui
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "8080:8080"
+    environment:
+      API_UPSTREAM: api:8000
+    mem_limit: 256m
+
 volumes:
   postgres_data:
   kafka_data:

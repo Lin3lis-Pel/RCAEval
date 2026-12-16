@@ -1,0 +1,25 @@
+{{- if and .Values.streaming.enabled .Values.streaming.keda.enabled }}
+# CNCF Graduated KEDA ScaledObject: autoscales streaming anomaly detector pods directly on Kafka lag.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "aegis-rca.fullname" . }}-streaming-keda
+  labels:
+    {{- include "aegis-rca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: streaming
+spec:
+  scaleTargetRef:
+    name: {{ include "aegis-rca.fullname" . }}-streaming
+  pollingInterval: 15
+  cooldownPeriod: 60
+  minReplicaCount: {{ .Values.streaming.keda.minReplicaCount }}
+  maxReplicaCount: {{ .Values.streaming.keda.maxReplicaCount }}
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: {{ .Values.kafka.bootstrapServers | quote }}
+        consumerGroup: {{ .Values.streaming.consumerGroup | quote }}
+        topic: {{ .Values.streaming.keda.topic | quote }}
+        lagThreshold: {{ .Values.streaming.keda.lagThreshold | quote }}
+        offsetResetPolicy: earliest
+{{- end }}

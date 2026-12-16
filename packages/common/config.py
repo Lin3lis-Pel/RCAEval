@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     embedding_dimensions: int = Field(default=384, ge=64, le=4096)
     # Hard per-run budget cap prevents runaway agent loops from accumulating unexpected API spend.
     max_cost_usd: float = Field(default=0.25, gt=0.0, le=100.0)
+    # Deterministic stub mode supports high-RPS Kubernetes/HPA load testing at $0 LLM spend.
+    gateway_mode: Literal["live", "deterministic_stub"] = "live"
+    stub_latency_ms: int = Field(default=150, ge=0, le=30000)
+    cors_allow_origins: str = "*"
 
     # OpenTelemetry export endpoint (Arize Phoenix locally, Cloud Trace in GCP)
     otel_service_name: str = "aegis-rca"

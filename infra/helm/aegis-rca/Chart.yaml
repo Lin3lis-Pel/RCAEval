@@ -1,0 +1,15 @@
+apiVersion: v2
+name: aegis-rca
+description: Cloud-native Helm chart for AegisRCA (FastAPI LangGraph API, SRE UI, Kafka Streaming Detector, KEDA, Envoy Gateway API, Strimzi, Prometheus)
+type: application
+version: 0.1.0
+appVersion: "0.7.0"
+keywords:
+  - aiops
+  - rca
+  - rag
+  - pgvector
+  - kafka
+  - keda
+  - envoy-gateway
+  - opentelemetry
