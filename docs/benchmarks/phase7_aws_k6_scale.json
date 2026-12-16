@@ -1,0 +1,63 @@
+{
+  "phase": "phase-7",
+  "environment": {
+    "cloud": "aws",
+    "region": "eu-north-1",
+    "instance_type": "m7i-flex.large",
+    "kubernetes": "k3s v1.37.3",
+    "cncf_stack": [
+      "Kubernetes (k3s)",
+      "Helm v3",
+      "Envoy Gateway (Gateway API)",
+      "KEDA",
+      "Prometheus + Grafana",
+      "Argo CD",
+      "OpenTelemetry",
+      "CloudEvents v1.0"
+    ],
+    "gateway_mode": "deterministic_stub",
+    "stub_latency_ms": 120,
+    "llm_api_spend_usd": 0.0
+  },
+  "load_profile": {
+    "tool": "grafana-k6",
+    "script": "evals/loadtest/k6_scale_test.js",
+    "duration_seconds": 120,
+    "max_vus": 60,
+    "stages": ["20s->10vu", "40s->35vu", "40s->60vu", "20s->0vu"]
+  },
+  "before_fixes": {
+    "total_requests": 7552,
+    "avg_rps": 62.87,
+    "p50_ms": 107.96,
+    "p95_ms": 1504.19,
+    "error_rate": 0.0899,
+    "hpa_replicas_running": 3,
+    "hpa_replicas_pending": 1,
+    "bottlenecks_found": [
+      "deterministic_stub lacked stub embedder for hybrid RAG mode",
+      "KEDA ScaledObject needed cross-namespace FQDN for Kafka broker",
+      "200m CPU request prevented 4th HPA pod from scheduling on 2 vCPU",
+      "OTel span export retried unreachable phoenix:6006 when unset"
+    ]
+  },
+  "after_fixes": {
+    "total_requests": 3904,
+    "checks_passed": 3904,
+    "checks_total": 3904,
+    "error_rate": 0.0,
+    "avg_rps": 32.39,
+    "p50_ms": 182.76,
+    "p90_ms": 938.49,
+    "p95_ms": 5788.36,
+    "investigate_min_ms": 556.31,
+    "investigate_p50_ms": 7658.7,
+    "investigate_p95_ms": 14352.56,
+    "hpa_min_replicas": 1,
+    "hpa_max_replicas": 4,
+    "hpa_scaled_running_replicas": 4,
+    "pod_restarts": 0,
+    "envoy_gateway_programmed": true,
+    "keda_hpa_generated": true
+  }
+}

@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aegis-rca.fullname" . }}-config
+  labels:
+    {{- include "aegis-rca.labels" . | nindent 4 }}
+data:
+  POSTGRES_HOST: {{ include "aegis-rca.postgresHost" . | quote }}
+  POSTGRES_PORT: {{ .Values.postgres.external.port | default 5432 | quote }}
+  POSTGRES_DB: {{ .Values.postgres.db | quote }}
+  POSTGRES_USER: {{ .Values.postgres.user | quote }}
+  KAFKA_BOOTSTRAP_SERVERS: {{ .Values.kafka.bootstrapServers | quote }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.observability.otelEndpoint | quote }}
+  {{- range $key, $val := .Values.api.env }}
+  {{ $key }}: {{ $val | quote }}
+  {{- end }}

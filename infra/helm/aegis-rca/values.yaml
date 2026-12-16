@@ -1,0 +1,110 @@
+global:
+  namespace: aegis-rca
+  imagePullPolicy: IfNotPresent
+
+api:
+  image:
+    repository: aegis-rca-api
+    tag: latest
+  replicaCount: 1
+  port: 8000
+  env:
+    APP_ENV: prod
+    LOG_LEVEL: INFO
+    GATEWAY_MODE: live
+    STUB_LATENCY_MS: "150"
+    ENABLE_MODEL_ESCALATION: "false"
+    MAX_COST_USD: "0.25"
+    CORS_ALLOW_ORIGINS: "*"
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  hpa:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 4
+    targetCPUUtilizationPercentage: 60
+    targetMemoryUtilizationPercentage: 80
+
+ui:
+  image:
+    repository: aegis-rca-ui
+    tag: latest
+  replicaCount: 1
+  port: 8080
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+streaming:
+  enabled: true
+  image:
+    repository: aegis-rca-streaming
+    tag: latest
+  replicaCount: 1
+  metricsPort: 9101
+  consumerGroup: aegis-anomaly-detector
+  resources:
+    requests:
+      cpu: 150m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  keda:
+    enabled: true
+    minReplicaCount: 1
+    maxReplicaCount: 4
+    lagThreshold: "50"
+    topic: telemetry.metrics
+
+postgres:
+  external:
+    enabled: false
+    host: ""
+    port: 5432
+  image: pgvector/pgvector:pg16
+  db: aegis_rca
+  user: aegis
+  password: aegis_change_me_in_secret
+  storageSize: 10Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+kafka:
+  # Toggle Strimzi CNCF Operator CRDs vs lightweight single-broker KRaft StatefulSet.
+  mode: statefulset
+  bootstrapServers: aegis-rca-kafka:29092
+  image: apache/kafka:3.9.0
+  strimzi:
+    replicas: 1
+    storageSize: 10Gi
+
+gateway:
+  # CNCF Envoy Gateway / Kubernetes Gateway API routing (disable to fall back to Ingress/NodePort).
+  enabled: true
+  gatewayClassName: eg
+  host: ""
+  uiNodePort: 30080
+
+secrets:
+  openrouterApiKey: ""
+
+observability:
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+  otelEndpoint: http://phoenix:4317

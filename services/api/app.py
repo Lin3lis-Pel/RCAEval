@@ -5,16 +5,23 @@ from __future__ import annotations
 import json
 import queue
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from packages.common.config import Settings, get_settings
 from packages.common.schemas import IncidentAlertData
-from packages.gateway.client import GatewayConfig, OpenRouterGateway, is_configured_api_key
+from packages.gateway.client import (
+    DeterministicStubGateway,
+    GatewayConfig,
+    OpenRouterGateway,
+    is_configured_api_key,
+)
 from packages.rag.embedder import Embedder, OpenRouterEmbedder
 from services.api.agent.graph import InvestigationOutcome, RCAAgentOrchestrator
 from services.api.checkpointer import PostgresCheckpointSaver
@@ -302,26 +309,88 @@ def format_sse_frame(event: InvestigationEvent) -> str:
     return f"id: {event.seq}\nevent: {event.stage}\ndata: {payload}\n\n"
 
 
+def _load_benchmark_summaries(benchmarks_dir: Path) -> dict[str, Any]:
+    """Load verified Phase 6 benchmark scorecards for the SRE Dashboard UI."""
+    files = {
+        "phase6_full48_blind": "phase6_full48_blind.json",
+        "phase6_full48_smart_escalation": "phase6_full48_smart_escalation.json",
+        "phase6_rag_ablations": "phase6_rag_ablations.json",
+        "phase6_tool_profile_lean5": "phase6_tool_profile_lean5.json",
+        "phase6_tool_profile_unified6": "phase6_tool_profile_unified6.json",
+        "phase6_model_gemini38flash": "phase6_model_gemini38flash.json",
+    }
+    summaries: dict[str, Any] = {}
+    for key, filename in files.items():
+        path = benchmarks_dir / filename
+        if not path.exists():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if "ablations" in raw:
+            summaries[key] = {
+                "case_count": raw.get("case_count"),
+                "ablations": raw.get("ablations", []),
+            }
+        else:
+            summaries[key] = {
+                "runner": raw.get("runner"),
+                "scorecards": raw.get("scorecards", []),
+            }
+    return summaries
+
+
 def create_app(
     *,
     repository: AgentRepository,
     orchestrator: RCAAgentOrchestrator,
     promotion_store: KBPromotionStore | None = None,
     promotion_embedder: Embedder | None = None,
+    readiness_check: Callable[[], bool] | None = None,
+    cors_allow_origins: str = "*",
+    benchmarks_dir: Path | None = None,
+    gateway_mode: str = "live",
 ) -> FastAPI:
     """Build the FastAPI application bound to injected repository and orchestrator seams."""
     coordinator = InvestigationCoordinator(repository=repository, orchestrator=orchestrator)
     app = FastAPI(
         title="AegisRCA Agentic AIOps API",
-        version="0.1.0",
+        version="0.2.0",
         description="LangGraph Agentic RCA orchestrator, sandboxed HITL proposals, and live SSE streams.",
+    )
+    origins = [o.strip() for o in cors_allow_origins.split(",") if o.strip()] or ["*"]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
     app.state.coordinator = coordinator
     app.state.repository = repository
+    resolved_benchmarks_dir = benchmarks_dir or Path("docs/benchmarks")
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "aegis-rca-api"}
+        return {"status": "ok", "service": "aegis-rca-api", "gateway_mode": gateway_mode}
+
+    @app.get("/readyz")
+    def readyz() -> dict[str, str]:
+        if readiness_check is not None:
+            try:
+                ok = readiness_check()
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503, detail=f"Dependency check failed: {exc}"
+                ) from exc
+            if not ok:
+                raise HTTPException(status_code=503, detail="Database readiness check failed")
+        return {"status": "ready", "service": "aegis-rca-api"}
+
+    @app.get("/benchmarks")
+    def benchmarks() -> dict[str, Any]:
+        return {"benchmarks": _load_benchmark_summaries(resolved_benchmarks_dir)}
 
     @app.get("/metrics")
     def metrics() -> Response:
@@ -373,6 +442,31 @@ def create_app(
             "proposal": outcome.proposal.model_dump(mode="json") if outcome.proposal else None,
             "kb_draft": outcome.kb_draft.model_dump(mode="json") if outcome.kb_draft else None,
             "event_count": len(outcome.events),
+        }
+
+    @app.post("/incidents/{incident_id}/investigate/async", status_code=202)
+    def trigger_investigation_async(incident_id: str, body: InvestigateRequest) -> dict[str, str]:
+        """Launch investigation in a background thread so UI clients can subscribe to SSE immediately."""
+        alert = IncidentAlertData(
+            incident_id=incident_id,
+            case_id=body.case_id,
+            system=body.system,
+            severity=body.severity,
+            affected_services=body.affected_services,
+            trigger_signals=body.trigger_signals,
+        )
+        repository.upsert_incident(alert, status=IncidentStatus.INVESTIGATING)
+        worker = threading.Thread(
+            target=coordinator.run_investigation,
+            args=(alert,),
+            kwargs={"auto_dry_run": body.auto_dry_run},
+            daemon=True,
+        )
+        worker.start()
+        return {
+            "incident_id": incident_id,
+            "status": IncidentStatus.INVESTIGATING.value,
+            "stream_url": f"/incidents/{incident_id}/stream",
         }
 
     @app.get("/incidents/{incident_id}/stream")
@@ -457,7 +551,7 @@ def build_default_app(settings: Settings | None = None) -> FastAPI:
     configure_tracing(
         service_name=f"{cfg.otel_service_name}-api",
         otlp_endpoint=cfg.otel_exporter_otlp_endpoint,
-        enabled=cfg.app_env != "ci",
+        enabled=cfg.app_env != "ci" and bool(cfg.otel_exporter_otlp_endpoint.strip()),
     )
     repo = PostgresAgentRepository(cfg.postgres_dsn)
     toolkit = build_default_toolkit(cfg)
@@ -475,9 +569,15 @@ def build_default_app(settings: Settings | None = None) -> FastAPI:
         embedding_model=base_gw_cfg.embedding_model,
         embedding_dimensions=base_gw_cfg.embedding_dimensions,
     )
-    gateway = OpenRouterGateway(server_gw_cfg)
+    gateway: OpenRouterGateway
+    if cfg.gateway_mode == "deterministic_stub":
+        gateway = DeterministicStubGateway(server_gw_cfg, stub_latency_ms=cfg.stub_latency_ms)
+    else:
+        gateway = OpenRouterGateway(server_gw_cfg)
     embedder: Embedder | None = None
-    if is_configured_api_key(cfg.openrouter_api_key.get_secret_value()):
+    if cfg.gateway_mode == "live" and is_configured_api_key(
+        cfg.openrouter_api_key.get_secret_value()
+    ):
         embedder = OpenRouterEmbedder(
             model=cfg.embedding_model,
             dimensions=cfg.embedding_dimensions,
@@ -494,9 +594,17 @@ def build_default_app(settings: Settings | None = None) -> FastAPI:
         recent_proposals_provider=repo.list_recent_proposals_for_target,
     )
     promotion_store = PostgresKBPromotionStore(cfg.postgres_dsn)
+
+    def _check_db_ready() -> bool:
+        repo.list_incidents(limit=1)
+        return True
+
     return create_app(
         repository=repo,
         orchestrator=orchestrator,
         promotion_store=promotion_store,
         promotion_embedder=embedder,
+        readiness_check=_check_db_ready,
+        cors_allow_origins=cfg.cors_allow_origins,
+        gateway_mode=cfg.gateway_mode,
     )

@@ -33,10 +33,17 @@ data/cache/
 .ipynb_checkpoints/
 docs/benchmarks/transcripts_*/
 
-# Frontend (Phase 7)
+# Frontend & Infrastructure (Phase 7)
 frontend/node_modules/
 frontend/.next/
 frontend/out/
+services/ui/node_modules/
+services/ui/dist/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.pub
 
 # OS & Editor artifacts
 .DS_Store

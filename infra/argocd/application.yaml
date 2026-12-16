@@ -1,0 +1,25 @@
+# CNCF Graduated Argo CD GitOps Application syncing AegisRCA Helm chart from main.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: aegis-rca
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Lin3lis-Pel/RCAEval.git
+    targetRevision: main
+    path: infra/helm/aegis-rca
+    helm:
+      valueFiles:
+        - values.yaml
+        - values-aws.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: aegis-rca
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

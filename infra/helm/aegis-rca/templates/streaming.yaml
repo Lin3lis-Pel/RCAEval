@@ -1,0 +1,64 @@
+{{- if .Values.streaming.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aegis-rca.fullname" . }}-streaming
+  labels:
+    {{- include "aegis-rca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: streaming
+spec:
+  replicas: {{ .Values.streaming.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: streaming
+  template:
+    metadata:
+      labels:
+        {{- include "aegis-rca.labels" . | nindent 8 }}
+        app.kubernetes.io/component: streaming
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.streaming.metricsPort | quote }}
+    spec:
+      containers:
+        - name: streaming
+          image: "{{ .Values.streaming.image.repository }}:{{ .Values.streaming.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          args:
+            - "python"
+            - "-m"
+            - "services.streaming.cli"
+            - "consume"
+            - "--group-id"
+            - {{ .Values.streaming.consumerGroup | quote }}
+            - "--metrics-port"
+            - {{ .Values.streaming.metricsPort | quote }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.streaming.metricsPort }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "aegis-rca.fullname" . }}-config
+            - secretRef:
+                name: {{ include "aegis-rca.fullname" . }}-secrets
+          resources:
+            {{- toYaml .Values.streaming.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aegis-rca.fullname" . }}-streaming
+  labels:
+    {{- include "aegis-rca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: streaming
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: streaming
+  ports:
+    - name: metrics
+      port: {{ .Values.streaming.metricsPort }}
+      targetPort: metrics
+{{- end }}

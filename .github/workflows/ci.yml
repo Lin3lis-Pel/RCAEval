@@ -111,4 +111,22 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Validate compose configuration
-        run: docker compose --profile observability config --quiet
+        run: docker compose --profile observability --profile app config --quiet
+
+  ui-build:
+    name: UI Typecheck & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install and build SRE Dashboard UI
+        working-directory: services/ui
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
