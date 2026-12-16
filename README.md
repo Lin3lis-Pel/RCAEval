@@ -256,6 +256,31 @@ Across all **48 unseen full-split incidents** (`147` live runs total on `unified
 > 2. **Clear Safety-First vs. High-Throughput Operating Frontier:** Default Flash Budget (`ENABLE_MODEL_ESCALATION=false`) maximizes safety and Net Value (**`+0.471`**, **`91.7%` `Acc@Auto`**, **`93.3%` HITL interception**, **`2.0%` harmful**, `$0.002/inc`). Enabling Smart Escalation (`ENABLE_MODEL_ESCALATION=true`) lifts **Top-1 accuracy to `85.4%`**, **doubles autonomous fixes (`22.9% → 45.8%`)**, raises **total valid resolution to `83.3%` (`95.8%` on Online Boutique)**, and cuts **MTTR to `157.8s`** (`-40s`), at the tradeoff of `8.2%` harmful actions on trace-blind Train Ticket bursts where stronger models report higher confidence (`amb=0.0`).
 > 3. **Production Persistence Ready:** Durable PostgreSQL LangGraph checkpoints (`003_langgraph_checkpoints.sql`) survive API restarts mid-HITL pause, and an idempotent human-approved KB draft promoter (`POST /kb-drafts/promote`) turns verified fixes into searchable institutional memory without poisoning risk.
 
+## Phase 7: SRE Command Center UI, CNCF Kubernetes Stack & AWS Scalability Proof
+
+We packaged AegisRCA into a full **CNCF cloud-native stack** deployed live on **AWS `eu-north-1`** (`m7i-flex.large`, 2 vCPU / 8 GB RAM) and verified API routing, SSE streaming, HITL approvals, and live Kubernetes pod autoscaling under **Grafana k6** load ([`docs/benchmarks/phase7_aws_k6_scale.json`](docs/benchmarks/phase7_aws_k6_scale.json)):
+
+* **SRE Investigation & HITL Command Center (`services/ui/`):** React + TypeScript + Vite SPA behind Nginx (`50.9 KB` gzipped, SSE-unbuffered `/api` proxy) supporting live Server-Sent Events (`POST /incidents/{id}/investigate/async` + `/stream`), verified MCP evidence inspection, 1-click remediation Approve/Reject/Rollback, KB draft promotion, and live Phase 6 benchmark cards.
+* **CNCF Graduated & Incubating Stack (`infra/helm/aegis-rca/`, `infra/argocd/`, `infra/aws/terraform/`):**
+  * **Kubernetes (`k3s v1.37.3`) + Helm v3** packaging `api`, `ui`, `streaming`, `postgres (pgvector)`, and `kafka` (supporting both **Strimzi** CRDs and KRaft StatefulSet).
+  * **Envoy Gateway (Kubernetes Gateway API):** L7 routing (`/` → UI, `/api` → FastAPI) with `Gateway` + `HTTPRoute`.
+  * **HorizontalPodAutoscaler (HPA) + KEDA:** CPU/memory autoscaling (`1 → 4` API pods) + Kafka consumer-lag autoscaling (`ScaledObject` → `keda-hpa-aegis-rca-streaming-keda`).
+  * **Prometheus + Grafana (`kube-prometheus-stack` + `ServiceMonitor`)** and **Argo CD** declarative GitOps (`infra/argocd/application.yaml`).
+* **Two-Layer Load Testing (`evals/loadtest/`):** Grafana k6 (`k6_scale_test.js`) + Python Locust (`locustfile.py`) running against `GATEWAY_MODE=deterministic_stub` (`STUB_LATENCY_MS=120`) to validate full FastAPI + LangGraph + 6 MCP tools + PostgreSQL `pgvector` scaling at **`$0.00` LLM spend**.
+
+### Live AWS `eu-north-1` Grafana k6 Scalability Results (60 VUs, 2 min via Envoy Gateway)
+| Metric | Initial k6 Run *(Before Fixes)* | **Verified k6 Run (`v0.7.1`)** |
+| :--- | :---: | :---: |
+| **Total Requests / Checks Passed** | `7,552` (`91.0%`) | **`3,904 / 3,904 (100.00%)`** |
+| **HTTP Error Rate** | `8.99%` *(stub lacked embedder for hybrid RAG)* | **`0.00%`** (`0` errors across `/health`, `/incidents`, `/benchmarks`, `/investigate`) |
+| **Sustained Throughput / Overall p50** | `62.9 RPS` / `108 ms` | **`32.4 RPS`** / **`182.8 ms`** *(incl. full LangGraph + Postgres runs)* |
+| **Full `/investigate` Latency (min / p50 / p95)** | failed (`500`) | **`556 ms` / `7.66 s` / `14.35 s`** (`0` timeouts under 60 VUs) |
+| **Kubernetes HPA Autoscaling (`aegis-rca-api`)** | `1 → 3 Running` (`1 Pending` on `200m` req) | **`1 → 4 / 4 Running`** (`0` restarts; CPU `227%/35%`) |
+| **Envoy Gateway / KEDA / LLM API Cost** | `PROGRAMMED=True` / DNS fix needed / `$0.00` | **`PROGRAMMED=True`** / **KEDA HPA generated** / **`$0.00`** |
+
+> **Real Bottlenecks Caught by AWS Load Testing:** (1) `GATEWAY_MODE=deterministic_stub` needed a `$0` stub embedder in `build_default_toolkit` so `mode="hybrid"` RAG executes cleanly without an OpenRouter key; (2) KEDA (in namespace `keda`) required cross-namespace FQDN `aegis-rca-kafka.aegis-rca.svc.cluster.local:29092`; (3) lowering API CPU request (`200m → 100m`) enabled all 4 HPA pods to schedule cleanly on 2 vCPU; and (4) gating OTel export on non-empty `OTEL_EXPORTER_OTLP_ENDPOINT` eliminated unreachable `phoenix:6006` retry stalls.
+> **Clean AWS Teardown:** Run `.\scripts\aws_teardown.ps1` to remove only AegisRCA EC2, ECR, Security Group, and IAM resources when finished demoing.
+
 ## Quickstart (Local)
 
 ### 1. Prerequisites
@@ -304,17 +329,18 @@ uv run python -m services.pipeline.cli search "cartservice cpu saturation" --sys
 │   ├── manifests/       # Deterministic 80/20 split_manifest.json
 │   └── runbooks/        # Curated SRE runbooks and OB/TT service topology docs
 ├── docs/adr/            # Architecture Decision Records
-├── infra/               # Postgres init SQL, migrations, Prometheus config, future GCP IaC
+├── infra/               # Postgres migrations, Prometheus/Grafana, Helm chart, Argo CD, AWS Terraform
 ├── notebooks/           # Local EDA notebooks
 ├── packages/
 │   ├── common/          # Pydantic domain schemas, 12-factor settings, structured logging
-│   ├── gateway/         # OpenRouter multi-model router, guardrails, cost tracker
+│   ├── gateway/         # OpenRouter multi-model router, deterministic load-test stub, budgets
 │   └── rag/             # Drain3 log miner, pluggable embedder, Postgres hybrid retriever
 ├── services/
 │   ├── pipeline/        # RCAEval Parquet loader, 80/20 splitter, baselines, migrations, indexer
 │   ├── streaming/       # Kafka replay producer & streaming anomaly detector
 │   ├── mcp_server/      # Typed MCP tool server over telemetry and KB
-│   └── api/             # FastAPI SSE backend & LangGraph agent orchestrator
-├── evals/               # Reproducible RAG/Agent/Model benchmark harness
+│   ├── api/             # FastAPI SSE backend, LangGraph agent orchestrator, Postgres checkpointer
+│   └── ui/              # React + TypeScript SRE Investigation & HITL Command Center (Nginx)
+├── evals/               # Reproducible RAG/Agent/Model benchmarks + k6/Locust load tests
 └── tests/               # Unit and live PostgreSQL integration test suites
 ```
